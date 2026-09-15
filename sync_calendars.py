@@ -59,6 +59,9 @@ HEARTBEAT_DAY_END = int(os.getenv('HEARTBEAT_DAY_END', '22'))       # hour (0-23
 RECONCILE_HOUR = int(os.getenv('RECONCILE_HOUR', '14'))  # hour of day to run daily reconcile
 LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()  # DEBUG, INFO, WARNING, ERROR
 
+# (connect, read) timeout in seconds for every requests-based call
+HTTP_TIMEOUT = (10, int(os.getenv('HTTP_TIMEOUT', '60')))
+
 # Sync time window. The PAST bound keeps recently-passed events in scope for a short
 # while; the FUTURE bound is intentionally large. The window's only historical job was
 # to bound infinite recurring-event expansion — once recurring events are synced as
@@ -537,7 +540,7 @@ class CalendarSync:
             return
 
         try:
-            response = requests.post(notify_url, data=message.encode('utf-8'))
+            response = requests.post(notify_url, data=message.encode('utf-8'), timeout=HTTP_TIMEOUT)
             if response.status_code == 200:
                 logger.info(f"Notification sent: {title}")
                 self.state['last_notification_sent'] = datetime.now().isoformat()
@@ -582,7 +585,8 @@ class CalendarSync:
         client = caldav.DAVClient(
             url=icloud_config['url'],
             username=icloud_config['username'],
-            password=icloud_config['password']
+            password=icloud_config['password'],
+            timeout=HTTP_TIMEOUT
         )
 
         principal = client.principal()

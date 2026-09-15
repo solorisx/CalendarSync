@@ -31,7 +31,7 @@ import caldav
 
 # Reuse the sync engine's own derivations rather than re-deriving them here. Every
 # rule this file duplicated eventually drifted from the thing it was auditing.
-from sync_calendars import CalendarSync, ONEWAY_UID_RE
+from sync_calendars import CalendarSync, ONEWAY_UID_RE, HTTP_TIMEOUT
 
 # ---------------------------------------------------------------------------
 # Config / paths (same as sync_calendars.py)
@@ -112,6 +112,7 @@ def get_icloud_calendar(config):
         url=icloud_cfg['url'],
         username=icloud_cfg['username'],
         password=icloud_cfg['password'],
+        timeout=HTTP_TIMEOUT,
     )
     principal = client.principal()
     calendars = principal.calendars()
