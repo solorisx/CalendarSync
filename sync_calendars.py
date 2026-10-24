@@ -549,6 +549,34 @@ class CalendarSync:
         except Exception as e:
             logger.error(f"Error sending notification: {e}")
 
+    def ping_healthchecks(self, suffix='', data=None):
+        """Ping healthchecks.io so a sync that stops running gets noticed.
+
+        ntfy only reports failures the sync is alive enough to report. The failure
+        mode it cannot cover is silence: a hung request, a killed container, a Pi
+        that never came back. healthchecks.io watches for the missing ping and
+        alerts on its own, which is the only signal that survives the process
+        being stuck.
+
+        suffix is '' (success), '/start' or '/fail'. A ping that itself fails is
+        logged and swallowed — monitoring must never break the thing it watches.
+        """
+        base = self.config.get('healthchecks_url')
+        if not base:
+            return
+
+        url = base.rstrip('/') + suffix
+        try:
+            # The body shows up in the check's event log on healthchecks.io; it caps
+            # bodies at 100KB, and our summaries are far shorter.
+            response = requests.post(url, data=(data or '').encode('utf-8'), timeout=HTTP_TIMEOUT)
+            if response.status_code == 200:
+                logger.debug(f"healthchecks ping sent{suffix and ' (' + suffix.lstrip('/') + ')'}")
+            else:
+                logger.warning(f"healthchecks ping failed (HTTP {response.status_code}) for {suffix or 'success'}")
+        except Exception as e:
+            logger.warning(f"Error pinging healthchecks: {e}")
+
     def get_google_service(self):
         """Authenticate and return Google Calendar service"""
         creds = None
@@ -1981,6 +2009,10 @@ class CalendarSync:
             logger.info(f"Starting sync at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
             logger.info("="*60)
 
+            # /start lets healthchecks.io measure how long a run takes, so a sync that
+            # begins and never ends is distinguishable from one that never began.
+            self.ping_healthchecks('/start')
+
             google_service = self.get_google_service()
             icloud_calendar = self.get_icloud_calendar()
 
@@ -2151,6 +2183,7 @@ class CalendarSync:
                     else:
                         logger.debug(f"Heartbeat due but outside day hours ({HEARTBEAT_DAY_START}:00-{HEARTBEAT_DAY_END}:00), skipping")
 
+            self.ping_healthchecks(data=message)
             return True
 
         except Exception as e:
@@ -2174,6 +2207,10 @@ class CalendarSync:
                 self.state['last_error'] = error_msg
                 self.save_state()
 
+            # Unlike the ntfy notification, this is sent on every failed run: the
+            # de-duplication above would otherwise leave healthchecks.io believing the
+            # last run succeeded for as long as the same error keeps repeating.
+            self.ping_healthchecks('/fail', data=error_msg)
             return False
 
 def main():

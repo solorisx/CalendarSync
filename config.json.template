@@ -18,6 +18,7 @@
     }
   ],
   "notify_url": "https://ntfy.sh/your-channel",
+  "healthchecks_url": "https://hc-ping.com/your-uuid",
   "sync_past_days": 1,
   "sync_future_days": 1825
 }

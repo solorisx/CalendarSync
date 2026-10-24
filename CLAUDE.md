@@ -174,13 +174,35 @@ docker-compose exec calendar-sync python sync_once.py
   - Separate sections for added/deleted events from each source
   - Summary counts if more than 5 events
 
+### Liveness Monitoring (healthchecks.io)
+ntfy can only report failures the sync is alive enough to report; it says nothing when the
+process is stuck, killed, or the host is down. `ping_healthchecks()` covers that gap when
+`config.json` sets `healthchecks_url`: `/start` at the top of `run_sync`, the plain URL on
+success, `/fail` on exception, with the run summary or error as the body.
+
+Two rules that are easy to break:
+- The `/fail` ping is **not** de-duplicated the way the ntfy error notification is. If it
+  were, a repeating error would leave the check's last state at "success" for as long as
+  the failure kept repeating.
+- A ping never propagates an exception and always carries `HTTP_TIMEOUT`. A monitor that
+  can hang or raise reintroduces exactly the silent-freeze failure it exists to detect.
+
+### Network Timeouts
+`HTTP_TIMEOUT` (connect, read) must be passed to every requests-based call: the ntfy POST,
+the healthchecks pings, and both `caldav.DAVClient` constructions (`sync_calendars.py` and
+`reconcile.py`). Both libraries default to no timeout, and `main()` is a single-threaded
+loop, so one stalled connection freezes syncing indefinitely while the container still
+reports "Up" — this happened in prod for 9 days. Google API calls are already bounded by
+httplib2's own 60s socket timeout. The read timeout bounds the gap between bytes, not the
+total response, so large CalDAV reports are unaffected.
+
 ## Dependencies
 
 Key libraries:
 - `caldav` - iCloud CalDAV protocol
 - `google-api-python-client` - Google Calendar API
 - `icalendar` - iCal format parsing/generation
-- `requests` - notify.sh HTTP notifications
+- `requests` - ntfy.sh HTTP notifications and healthchecks.io pings
 
 ## Important Notes
 

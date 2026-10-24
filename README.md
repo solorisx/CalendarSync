@@ -76,7 +76,8 @@ Edit `data/config.json`:
       "writeback": false
     }
   ],
-  "notify_url": "https://ntfy.sh/your-unique-channel"
+  "notify_url": "https://ntfy.sh/your-unique-channel",
+  "healthchecks_url": "https://hc-ping.com/your-uuid"
 }
 ```
 
@@ -86,6 +87,27 @@ Edit `data/config.json`:
 - `sync_target_updates`: Optional - see [Editing the Copy (write-back)](#editing-the-copy-write-back) below. Both directions default to `true`; set either to `false`, or the whole block to `false`, to disable.
 - `oneway_google_calendars`: Optional - see [One-Way Mirror Calendars](#one-way-mirror-calendars) below. Omit or set to `[]` to disable.
 - `notify_url`: Optional - set to `null` or `""` to disable notifications
+- `healthchecks_url`: Optional - see [Dead Man's Switch (healthchecks.io)](#dead-mans-switch-healthchecksio) below. Omit to disable.
+
+#### Dead Man's Switch (healthchecks.io)
+
+ntfy tells you about failures the sync is *alive enough to report*. It cannot tell you
+about silence: a hung network call, a stopped container, a Pi that never came back. For
+that, point the sync at a [healthchecks.io](https://healthchecks.io) check (or a
+self-hosted instance - any ping URL works):
+
+```json
+"healthchecks_url": "https://hc-ping.com/your-uuid"
+```
+
+Each sync pings `/start` when it begins, the plain URL when it succeeds, and `/fail` when
+it raises, with the run summary or error as the ping body, so the event log on
+healthchecks.io shows what each run did. If the success ping stops arriving,
+healthchecks.io alerts you by its own schedule, from outside the machine that is stuck.
+
+Configure the check with **Period** = your `SYNC_INTERVAL` (default 15 minutes) and a
+**Grace Time** comfortably above one run - 10 minutes is plenty. A ping that fails is
+logged and ignored: monitoring never breaks the sync it watches.
 
 #### Editing the Copy (write-back)
 
