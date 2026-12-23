@@ -1764,7 +1764,7 @@ class CalendarSync:
                                     # Keep the series' recurrence in sync (RRULE/EXDATE edits).
                                     if recurrence_lines:
                                         patch_body['recurrence'] = recurrence_lines
-                                    google_service.events().patch(
+                                    patched = google_service.events().patch(
                                         calendarId=self.config['google_calendar_id'],
                                         eventId=g_event['id'],
                                         body=patch_body
@@ -1772,10 +1772,10 @@ class CalendarSync:
                                     self.state['synced_events'][event_id]['last_modified_icloud'] = last_modified
                                     self.state['synced_events'][event_id]['last_modified'] = last_modified
                                     self.state['synced_events'][event_id]['title'] = event_title
-                                    # Our patch bumps Google's `updated`. Invalidate the
-                                    # Google baseline so the forward pass re-captures the
-                                    # post-write timestamp instead of bouncing it back.
-                                    self.state['synced_events'][event_id]['last_modified_google'] = None
+                                    # Our patch bumps Google's `updated`. Adopt it as the new
+                                    # baseline, so the forward pass neither bounces it back nor
+                                    # overlooks an edit made in Google before then.
+                                    self.state['synced_events'][event_id]['last_modified_google'] = (patched or {}).get('updated')
                                     updated_count += 1
                                     event_start = dtstart.isoformat() if isinstance(dtstart, datetime) else str(dtstart)
                                     updated_events.append({'title': event_title, 'start': event_start})
@@ -1848,15 +1848,18 @@ class CalendarSync:
                     logger.debug(f"Adding event to Google: {google_event['summary']} ({start_dict})")
 
                     try:
-                        retry(lambda: google_service.events().insert(
+                        inserted = retry(lambda: google_service.events().insert(
                             calendarId=self.config['google_calendar_id'],
                             body=google_event
                         ).execute())
 
+                        # Google's own timestamp is the baseline: an edit made there before
+                        # the next pass must still reach iCloud.
                         self._record_synced_event(
                             event_id, event_title, source='icloud',
                             start=event_start, end=event_end, last_modified=last_modified,
-                            last_modified_icloud=last_modified
+                            last_modified_icloud=last_modified,
+                            last_modified_google=(inserted or {}).get('updated')
                         )
                         synced_count += 1
                         added_events.append({
