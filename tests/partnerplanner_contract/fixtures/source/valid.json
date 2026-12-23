@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "name": "Work",
+  "timeZone": "Europe/Zurich",
+  "events": [
+    {
+      "id": "m1",
+      "summary": "Team meeting",
+      "location": "Room 1",
+      "start": {
+        "dateTime": "2026-03-10T09:00:00+01:00",
+        "timeZone": "Europe/Zurich"
+      },
+      "end": {
+        "dateTime": "2026-03-10T10:00:00+01:00",
+        "timeZone": "Europe/Zurich"
+      },
+      "transparency": "opaque"
+    },
+    {
+      "id": "d1",
+      "start": {
+        "date": "2026-03-12"
+      },
+      "end": {
+        "date": "2026-03-13"
+      }
+    }
+  ]
+}

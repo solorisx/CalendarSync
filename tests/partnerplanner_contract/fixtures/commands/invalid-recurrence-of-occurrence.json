@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "id": "01950000-0000-7000-8000-000000000013",
+      "op": "update_occurrence",
+      "googleEventId": "series1",
+      "baseUpdated": "2026-03-01T10:00:00.123Z",
+      "originalStart": {
+        "dateTime": "2026-03-09T18:00:00.000Z",
+        "timeZone": "Europe/Zurich"
+      },
+      "changes": {
+        "start": {
+          "dateTime": "2026-03-09T19:00:00.000Z",
+          "timeZone": "Europe/Zurich"
+        },
+        "end": {
+          "dateTime": "2026-03-09T20:00:00.000Z",
+          "timeZone": "Europe/Zurich"
+        },
+        "recurrence": []
+      }
+    }
+  ]
+}

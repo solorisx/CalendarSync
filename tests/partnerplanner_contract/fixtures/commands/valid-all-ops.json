@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "id": "01950000-0000-7000-8000-000000000010",
+      "op": "create",
+      "ppEventId": "01950000-0000-7000-8000-000000000001",
+      "event": {
+        "summary": "Dinner",
+        "description": null,
+        "location": "Luigi",
+        "start": {
+          "dateTime": "2026-03-14T18:30:00.000Z",
+          "timeZone": "Europe/Zurich"
+        },
+        "end": {
+          "dateTime": "2026-03-14T21:00:00.000Z",
+          "timeZone": "Europe/Zurich"
+        },
+        "recurrence": ["RRULE:FREQ=MONTHLY;BYDAY=2SA"]
+      }
+    },
+    {
+      "id": "01950000-0000-7000-8000-000000000011",
+      "op": "update",
+      "googleEventId": "allday1",
+      "baseUpdated": "2026-03-01T10:00:00.123Z",
+      "changes": {
+        "summary": "Easter",
+        "location": null,
+        "start": {
+          "date": "2026-04-03"
+        },
+        "end": {
+          "date": "2026-04-08"
+        },
+        "recurrence": []
+      }
+    },
+    {
+      "id": "01950000-0000-7000-8000-000000000012",
+      "op": "delete",
+      "googleEventId": "single1",
+      "baseUpdated": "2026-03-01T10:00:00.123Z"
+    },
+    {
+      "id": "01950000-0000-7000-8000-000000000013",
+      "op": "update_occurrence",
+      "googleEventId": "series1",
+      "baseUpdated": "2026-03-01T10:00:00.123Z",
+      "originalStart": {
+        "dateTime": "2026-03-09T18:00:00.000Z",
+        "timeZone": "Europe/Zurich"
+      },
+      "changes": {
+        "start": {
+          "dateTime": "2026-03-09T19:00:00.000Z",
+          "timeZone": "Europe/Zurich"
+        },
+        "end": {
+          "dateTime": "2026-03-09T20:00:00.000Z",
+          "timeZone": "Europe/Zurich"
+        }
+      }
+    },
+    {
+      "id": "01950000-0000-7000-8000-000000000014",
+      "op": "cancel_occurrence",
+      "googleEventId": "series1",
+      "baseUpdated": "2026-03-01T10:00:00.123Z",
+      "originalStart": {
+        "dateTime": "2026-03-23T18:00:00.000Z",
+        "timeZone": "Europe/Zurich"
+      }
+    }
+  ]
+}

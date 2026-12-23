@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "id": "01950000-0000-7000-8000-000000000011",
+      "op": "update",
+      "googleEventId": "allday1",
+      "changes": {
+        "summary": "Easter",
+        "location": null,
+        "start": {
+          "date": "2026-04-03"
+        },
+        "end": {
+          "date": "2026-04-08"
+        },
+        "recurrence": []
+      }
+    }
+  ]
+}

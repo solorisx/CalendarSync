@@ -158,6 +158,47 @@ configurable title **prefix** so you can tell it apart from your regular events:
 > `reconcile.py` audit lists them under their own "Mirrored (ok)" heading rather than
 > counting them as drift.
 
+#### PartnerPlanner bridge
+
+Optional, and **off by default**. [PartnerPlanner](https://github.com/solorisx/PartnerPlanner) is a
+planner app for couples that shows the paired calendar and can change it. The bridge sends the app
+what is in your paired **Google** calendar, and applies changes made in the app to it; the normal
+sync carries them over to iCloud. The app gets no Google or iCloud credentials.
+
+1. In PartnerPlanner, create a bridge (Settings → Calendar). It shows a token once, and a config block.
+2. Put the token into `.env` next to `docker-compose.yml` on the machine that runs the container
+   (`deploy.sh` doesn't copy that file):
+   ```
+   PARTNERPLANNER_TOKEN=ppb_...
+   ```
+3. Add the block to `data/config.json`:
+   ```json
+   "partnerplanner": {
+     "base_url": "https://your-app.example.com",
+     "command_poll_seconds": 60,
+     "window_past_days": 90,
+     "window_future_days": 730,
+     "extra_sources": []
+   }
+   ```
+4. Recreate the container: `docker-compose up -d --build`. The log says "PartnerPlanner bridge is on".
+
+Without the block, or without the token, nothing changes: the module isn't used and the main loop is
+the same as before. To switch it off again, remove the block or set `"enabled": false`, and restart.
+
+- **What is sent:** title, description, location, times, recurrence and IDs of the events in the
+  window. No attendees and nothing else. The calendar is always `google_calendar_id`; one-way
+  mirrored calendars are not included.
+- **What the app can do:** create, change and delete events in that calendar, also single occurrences
+  of a series. If the event was changed in the calendar since the app last saw it, the calendar wins.
+- **How often:** it asks for changes every `command_poll_seconds` (at least 30), and starts a sync pass
+  right after applying one. If the app can't be reached, it asks less often and tells you once.
+- **`extra_sources`** (optional): other Google calendars that the app shows as "busy", e.g.
+  `{"key": "work", "calendar_id": "...", "name": "Work"}`. Their titles and locations are not sent
+  unless you add `"details": true`.
+- **Limits of the sync also apply here:** location and changes to a single occurrence stay in Google
+  and don't reach iCloud (a cancelled occurrence does).
+
 ### 5. Initial Authentication
 
 Run OAuth authentication locally (Docker can't open a browser):
@@ -269,6 +310,10 @@ Recurring events sync as **real recurring series** (they carry their `RRULE`), s
 weekly meeting is a single recurring event on both sides — not dozens of copies.
 Deleting a single occurrence propagates as an exclusion (`EXDATE`). Editing or moving a
 *single* occurrence of a series (an override) is not synced separately in this version.
+
+Series keep their time zone on both sides, so a 19:00 event stays at 19:00 when daylight saving time
+changes. Copies written by versions before this fix are in UTC and move by an hour; each one is
+corrected the next time its original is edited.
 
 **One-time cutover after upgrading:** earlier versions expanded recurring series into many
 per-occurrence copies. After upgrading, each series becomes one recurring event, but the old
@@ -445,6 +490,7 @@ CalendarSync/
 │   └── sync_state.json  # Sync state tracking
 ├── sync_calendars.py    # Main sync service
 ├── sync_once.py         # One-time sync script
+├── partnerplanner_bridge.py # Optional PartnerPlanner bridge (off by default)
 ├── initial_auth.py      # OAuth setup helper
 ├── docker-compose.yml   # Docker configuration
 ├── Dockerfile           # Container definition
