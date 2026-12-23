@@ -15,7 +15,8 @@ import hashlib
 import re
 from io import StringIO
 from datetime import datetime, timedelta, timezone, date
-from icalendar import Calendar, Event, Alarm
+from zoneinfo import ZoneInfo
+from icalendar import Calendar, Event, Alarm, Timezone, TimezoneDaylight, TimezoneStandard
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
@@ -172,6 +173,71 @@ def _same_instant(a, b):
         return a == b
     return abs((da - db).total_seconds()) < 1.0
 
+
+def _named_zone(name):
+    """The ZoneInfo for an IANA name, or None for UTC, nothing and unknown names."""
+    if not name or str(name).upper() in ('UTC', 'GMT', 'ETC/UTC', 'Z'):
+        return None
+    try:
+        return ZoneInfo(str(name))
+    except Exception:
+        return None
+
+
+def _zone_transitions(zone, year):
+    """The changes of UTC offset in a year, as UTC datetimes."""
+    found = []
+    at = datetime(year, 1, 1, tzinfo=timezone.utc)
+    while at.year == year:
+        after = at + timedelta(days=1)
+        if at.astimezone(zone).utcoffset() != after.astimezone(zone).utcoffset():
+            low, high = at, after
+            while high - low > timedelta(seconds=1):
+                middle = low + (high - low) / 2
+                same = middle.astimezone(zone).utcoffset() == at.astimezone(zone).utcoffset()
+                low, high = (middle, high) if same else (low, middle)
+            found.append(high.replace(microsecond=0))
+        at = after
+    return found
+
+
+def _vtimezone(tzid, year):
+    """A VTIMEZONE for an IANA zone, valid from `year` on.
+
+    RFC 5545 wants one for every TZID that is used. Transitions become yearly rules
+    ("last Sunday of March"), which holds for zones with a regular DST."""
+    zone = ZoneInfo(tzid)
+    tz = Timezone()
+    tz.add('tzid', tzid)
+    transitions = _zone_transitions(zone, year)
+    if not transitions:
+        start = datetime(year, 1, 1, tzinfo=zone)
+        part = TimezoneStandard()
+        part.add('dtstart', start.replace(tzinfo=None))
+        part.add('tzoffsetfrom', start.utcoffset())
+        part.add('tzoffsetto', start.utcoffset())
+        part.add('tzname', start.tzname())
+        tz.add_component(part)
+        return tz
+    for at in transitions:
+        before = (at - timedelta(seconds=1)).astimezone(zone)
+        after = at.astimezone(zone)
+        # DTSTART is in the wall clock that was valid just before.
+        local = (at + before.utcoffset()).replace(tzinfo=None)
+        week = (local.day - 1) // 7 + 1
+        if (local + timedelta(days=7)).month != local.month:
+            week = -1
+        part = TimezoneDaylight() if after.dst() else TimezoneStandard()
+        part.add('dtstart', local)
+        part.add('tzoffsetfrom', before.utcoffset())
+        part.add('tzoffsetto', after.utcoffset())
+        part.add('tzname', after.tzname())
+        weekday = ('MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU')[local.weekday()]
+        part.add('rrule', {'freq': 'yearly', 'bymonth': local.month, 'byday': f"{week}{weekday}"})
+        tz.add_component(part)
+    return tz
+
+
 class CalendarSync:
     def __init__(self):
         self.config = self.load_config()
@@ -248,6 +314,11 @@ class CalendarSync:
         elif 'description' in component:
             del component['description']
         ev_start, ev_end = cls._google_start_end(event)
+        if event.get('recurrence') and isinstance(ev_start, datetime) and ev_start.tzinfo is timezone.utc:
+            # Older versions stored iCloud's series in Google as UTC. The VEVENT knows better.
+            own = _named_zone(getattr(component.get('dtstart'), 'params', {}).get('TZID'))
+            if own is not None:
+                ev_start, ev_end = ev_start.astimezone(own), ev_end.astimezone(own)
         component.pop('dtstart', None)
         component.pop('dtend', None)
         component.add('dtstart', ev_start)
@@ -265,7 +336,9 @@ class CalendarSync:
 
         Google represents all-day events with a ``date`` key (no ``dateTime``) and an
         *exclusive* end date — which is exactly iCal's VALUE=DATE DTEND convention, so a
-        ``date`` object round-trips as an all-day VEVENT. The previous code fell back to
+        ``date`` object round-trips as an all-day VEVENT. A timed SERIES keeps its own time
+        zone: its rule repeats in wall-clock time, so in UTC it would move by an hour when
+        DST changes. The previous code fell back to
         the ``date`` string and ran it through ``datetime.fromisoformat``, turning all-day
         events into midnight-UTC *timed* events (and shifting them by timezone)."""
         s, e = event['start'], event['end']
@@ -274,9 +347,43 @@ class CalendarSync:
         start_dt = datetime.fromisoformat(s['dateTime'].replace('Z', '+00:00'))
         end_dt = datetime.fromisoformat(e['dateTime'].replace('Z', '+00:00'))
         if start_dt.tzinfo is not None:
-            start_dt = start_dt.astimezone(timezone.utc)
-            end_dt = end_dt.astimezone(timezone.utc)
+            zone = _named_zone(s.get('timeZone')) if event.get('recurrence') else None
+            start_dt = start_dt.astimezone(zone or timezone.utc)
+            end_dt = end_dt.astimezone(zone or timezone.utc)
         return start_dt, end_dt
+
+    @staticmethod
+    def _add_missing_vtimezone(cal):
+        """Give a VCALENDAR the VTIMEZONE of its series' time zone, unless it has it."""
+        known = {str(c.get('tzid')) for c in cal.walk('VTIMEZONE')}
+        for component in cal.walk('VEVENT'):
+            start = component.get('dtstart')
+            tzid = getattr(start, 'params', {}).get('TZID')
+            if tzid and str(tzid) not in known and _named_zone(tzid) is not None:
+                known.add(str(tzid))
+                cal.subcomponents.insert(0, _vtimezone(str(tzid), start.dt.year - 1))
+
+    @staticmethod
+    def _google_times(component, dtstart, dtend, google_event=None):
+        """A VEVENT's (start, end) for the Google API.
+
+        A series is sent in its own time zone (see _google_start_end). Series that older
+        versions wrote into iCloud are in UTC; there the zone Google still has is used, so
+        that writing back an edit doesn't lose it. Everything else goes out as UTC."""
+        if not isinstance(dtstart, datetime):
+            return {'date': dtstart.isoformat()}, {'date': dtend.isoformat()}
+        tz_name = 'UTC'
+        if dtstart.tzinfo is not None and ('RRULE' in component or 'RDATE' in component):
+            own = getattr(component.get('dtstart'), 'params', {}).get('TZID')
+            in_google = ((google_event or {}).get('start') or {}).get('timeZone')
+            if _named_zone(own) is not None:
+                tz_name = str(own)
+            elif not dtstart.utcoffset() and _named_zone(in_google) is not None:
+                tz_name = in_google
+                dtstart = dtstart.astimezone(_named_zone(in_google))
+                dtend = dtend.astimezone(_named_zone(in_google))
+        return ({'dateTime': dtstart.isoformat(), 'timeZone': tz_name},
+                {'dateTime': dtend.isoformat(), 'timeZone': tz_name})
 
     @staticmethod
     def _apply_google_recurrence(component, recurrence_list):
@@ -286,6 +393,16 @@ class CalendarSync:
         written to iCloud as a real recurring VEVENT instead of expanded copies."""
         if not recurrence_list:
             return
+        start = component.get('dtstart')
+        tzid = getattr(start, 'params', {}).get('TZID')
+        zone = _named_zone(tzid)
+        if zone is not None:
+            # A cancelled occurrence is known as a UTC instant; EXDATE has to look like DTSTART.
+            def localize(match):
+                at = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                return f"EXDATE;TZID={tzid}:" + at.astimezone(zone).strftime("%Y%m%dT%H%M%S")
+            recurrence_list = [re.sub(r'^EXDATE:(\d{8}T\d{6}Z)$', localize, line)
+                               for line in recurrence_list]
         stub = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:stub\r\n"
                 + "\r\n".join(recurrence_list) + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
         parsed = Calendar.from_ical(stub)
@@ -790,6 +907,7 @@ class CalendarSync:
                                 component, event, recurrence=_recurrence_for(event)
                             )
                             break
+                    self._add_missing_vtimezone(cal)
                     icloud_event.data = cal.to_ical()
                     icloud_event.save()
                     entry['last_modified_google'] = last_modified
@@ -847,6 +965,7 @@ class CalendarSync:
                                         component, event, recurrence=_recurrence_for(event)
                                     )
                                     break
+                            self._add_missing_vtimezone(cal)
                             icloud_event.data = cal.to_ical()
                             icloud_event.save()
                             self.state['synced_events'][event_uid]['last_modified_google'] = last_modified
@@ -915,6 +1034,7 @@ class CalendarSync:
             ical_event.add_component(alarm)
 
             cal.add_component(ical_event)
+            self._add_missing_vtimezone(cal)
 
             try:
                 event_start = event['start'].get('dateTime', event['start'].get('date'))
@@ -1335,7 +1455,8 @@ class CalendarSync:
         }
 
     def _writeback_to_google(self, google_service, component, icloud_uid, state_key, entry,
-                             last_modified, recurrence_lines, oneway_writeback, counters):
+                             last_modified, recurrence_lines, oneway_writeback, counters,
+                             google_event=None):
         """Push an edit made on the iCloud COPY of a Google-origin event back to Google.
 
         Patches the event in the calendar that actually owns it: the primary calendar for
@@ -1421,12 +1542,7 @@ class CalendarSync:
             # order as _icloud_component_end).
             duration = component.get('duration')
             dtend = dtstart + duration.dt if duration is not None else dtstart
-        if isinstance(dtstart, datetime):
-            start_dict = {'dateTime': dtstart.isoformat(), 'timeZone': 'UTC'}
-            end_dict = {'dateTime': dtend.isoformat(), 'timeZone': 'UTC'}
-        else:
-            start_dict = {'date': dtstart.isoformat()}
-            end_dict = {'date': dtend.isoformat()}
+        start_dict, end_dict = self._google_times(component, dtstart, dtend, google_event)
         patch_body = {'summary': summary, 'start': start_dict, 'end': end_dict}
         if component.get('description'):
             patch_body['description'] = str(component.get('description'))
@@ -1519,6 +1635,7 @@ class CalendarSync:
 
         # Get existing Google events to check for duplicates
         existing_google_events = {}
+        google_events_by_id = {}
         try:
             logger.debug(f"Querying Google Calendar: {self.config['google_calendar_id']}")
             logger.debug(f"Time range: {time_min} to {time_max}")
@@ -1541,6 +1658,7 @@ class CalendarSync:
                 # Use iCalUID if available (for events synced from iCloud), otherwise use event ID
                 # iCalUID will be in format: "uid" or "uid_recurrence-datetime" for recurring instances
                 event_uid = g_event.get('iCalUID', g_event['id'])
+                google_events_by_id[g_event['id']] = g_event
                 existing_google_events[event_uid] = g_event
                 # Also index by stripped UID: Google events synced from iCloud via this app
                 # have their iCloud UID set as iCalUID (with leading '_' stripped). When iCloud
@@ -1606,6 +1724,7 @@ class CalendarSync:
                         self._writeback_to_google(
                             google_service, component, event_id, wb_key, wb_entry,
                             last_modified, recurrence_lines, oneway_writeback, counters,
+                            google_event=google_events_by_id.get(wb_key),
                         )
                         continue
 
@@ -1632,12 +1751,9 @@ class CalendarSync:
                                 try:
                                     dtstart = component.get('dtstart').dt
                                     dtend = component.get('dtend').dt
-                                    if isinstance(dtstart, datetime):
-                                        start_dict = {'dateTime': dtstart.isoformat(), 'timeZone': 'UTC'}
-                                        end_dict = {'dateTime': dtend.isoformat(), 'timeZone': 'UTC'}
-                                    else:
-                                        start_dict = {'date': dtstart.isoformat()}
-                                        end_dict = {'date': dtend.isoformat()}
+                                    start_dict, end_dict = self._google_times(
+                                        component, dtstart, dtend, g_event
+                                    )
                                     patch_body = {
                                         'summary': str(component.get('summary', 'No Title')),
                                         'start': start_dict,
@@ -1704,19 +1820,7 @@ class CalendarSync:
                     dtstart = component.get('dtstart').dt
                     dtend = component.get('dtend').dt
 
-                    # Handle all-day events
-                    if isinstance(dtstart, datetime):
-                        start_dict = {
-                            'dateTime': dtstart.isoformat(),
-                            'timeZone': 'UTC',
-                        }
-                        end_dict = {
-                            'dateTime': dtend.isoformat(),
-                            'timeZone': 'UTC',
-                        }
-                    else:
-                        start_dict = {'date': dtstart.isoformat()}
-                        end_dict = {'date': dtend.isoformat()}
+                    start_dict, end_dict = self._google_times(component, dtstart, dtend)
 
                     google_event = {
                         'summary': str(component.get('summary', 'No Title')),
@@ -2172,6 +2276,21 @@ class CalendarSync:
 
             return False
 
+def _load_bridge(sync):
+    """The optional PartnerPlanner bridge; None unless it is configured (see README).
+
+    Whatever goes wrong here must not stop the calendar sync."""
+    if not sync.config.get('partnerplanner'):
+        return None
+    try:
+        from partnerplanner_bridge import create_bridge
+        return create_bridge(sync)
+    except Exception as e:
+        logger.error(f"PartnerPlanner bridge not started: {type(e).__name__}")
+        logger.debug("Full traceback:", exc_info=True)
+        return None
+
+
 def main():
     """Main loop with scheduled syncing"""
     logger.info("Calendar Sync Service Starting...")
@@ -2179,9 +2298,12 @@ def main():
     logger.info(f"Daily reconcile scheduled at {RECONCILE_HOUR:02d}:00")
 
     sync = CalendarSync()
+    bridge = _load_bridge(sync)
 
     while True:
         sync.run_sync()
+        if bridge is not None:
+            bridge.after_sync()
 
         # Run daily reconcile once per day at RECONCILE_HOUR
         now = datetime.now()
@@ -2201,7 +2323,12 @@ def main():
             sync.run_reconcile()
 
         logger.info(f"Next sync in {SYNC_INTERVAL} seconds...")
-        time.sleep(SYNC_INTERVAL)
+        if bridge is None:
+            time.sleep(SYNC_INTERVAL)
+        else:
+            # Asks the app for changes meanwhile; returns early once it has applied one,
+            # so that iCloud gets it with the next pass right away.
+            bridge.wait(SYNC_INTERVAL)
 
 if __name__ == "__main__":
     main()

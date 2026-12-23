@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-03-02T06:00:00.123456+00:00",
+  "window": {
+    "from": "2025-12-02T06:00:00Z",
+    "to": "2028-03-01T06:00:00Z"
+  },
+  "timeZone": "Europe/Zurich",
+  "events": [
+    {
+      "id": "single1",
+      "status": "confirmed",
+      "iCalUID": "single1@google.com",
+      "summary": "Dentist",
+      "start": {
+        "dateTime": "2026-03-10T14:00:00+01:00",
+        "timeZone": "Europe/Zurich"
+      },
+      "end": {
+        "dateTime": "2026-03-10T15:00:00+01:00",
+        "timeZone": "Europe/Zurich"
+      },
+      "updated": "2026-03-01T10:00:00.123Z",
+      "origin": "google",
+      "location": "Main Street 1"
+    }
+  ]
+}

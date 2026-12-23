@@ -15,6 +15,18 @@ CalendarSync2 is a bidirectional calendar synchronization service that runs in D
   - Maintains sync state to avoid duplicate event creation
   - Sends notifications on sync completion or errors
 
+- `partnerplanner_bridge.py` - Optional bridge to the PartnerPlanner app, off unless `config.json`
+  has a `partnerplanner` block **and** `PARTNERPLANNER_TOKEN` is set. `main()` imports it only then.
+  - It reads and writes the paired Google calendar only. iCloud follows through the normal pass.
+  - Its public methods (`after_sync`, `wait`) never raise: a bridge problem must not stop the sync.
+  - The messages are defined by `tests/partnerplanner_contract/`, a copy of `packages/shared/bridge/`
+    in the PartnerPlanner repository. Change them there first.
+
+### Time Zones
+A recurring series is written with its own zone (`TZID` + `VTIMEZONE` in iCloud, `timeZone` in Google),
+because its rule repeats in wall-clock time. Single events are written in UTC. See `_google_start_end`
+and `_google_times`.
+
 ### State Management
 The application uses three persistent files in `/app/data/`:
 - `config.json` - Calendar credentials and configuration
@@ -114,6 +126,13 @@ docker-compose up -d --build
    docker-compose up -d
    ```
 
+### Automated Tests
+No network, no credentials:
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+for t in tests/test_*.py; do python3 "$t" || break; done
+```
+
 ### Testing Locally (Outside Docker)
 ```bash
 # Install dependencies
@@ -195,6 +214,7 @@ Changes to these files are immediately visible in the container:
 Rebuild the container when modifying:
 - `sync_calendars.py`
 - `sync_once.py`
+- `partnerplanner_bridge.py`
 - `requirements.txt`
 - `Dockerfile`
 
