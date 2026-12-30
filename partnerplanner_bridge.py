@@ -22,14 +22,16 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlsplit
 
+import httplib2
 import requests
+from google.auth.exceptions import TransportError
 
 VERSION = '1.0.0'
 SCHEMA_VERSION = 1
 API = '/api/v1/bridge'
 
-# (connect, read) in seconds
-TIMEOUT = (10, 60)
+# (connect, read) in seconds, like HTTP_TIMEOUT of the sync
+TIMEOUT = (10, int(os.getenv('HTTP_TIMEOUT', '60')))
 # Pause between two polls while the app can't be reached: doubles up to this.
 MAX_PAUSE = 900
 # The app calls the bridge offline after an hour.
@@ -111,6 +113,13 @@ def _is_permanent(exc):
     if status == 403:
         return not re.search(r'rateLimitExceeded|quotaExceeded', _error_reasons(exc))
     return status in (400, 404, 409, 410)
+
+
+def _is_unreachable(exc):
+    """Whether there was no answer at all, so that the next request would only wait as well."""
+    if isinstance(exc, AppError):
+        return exc.status is None
+    return isinstance(exc, (OSError, httplib2.HttpLib2Error, TransportError))
 
 
 def _error_reasons(exc):
@@ -241,9 +250,22 @@ class Bridge:
     def after_sync(self):
         """After each pass, also a failed one: Google may be fine while iCloud isn't."""
         self._guard('snapshot', self.push_snapshot)
-        for source in self.config.get('extra_sources') or []:
+        for source in self._extra_sources():
             self._guard('extra calendar', lambda source=source: self.push_source(source))
         self._guard('heartbeat', self.heartbeat)
+
+    def _extra_sources(self):
+        """The usable entries of "extra_sources". The owner is told once about the others."""
+        sources = self.config.get('extra_sources') or []
+        listed = sources if isinstance(sources, list) else []
+        valid = [s for s in listed if isinstance(s, dict) and s.get('key') and s.get('calendar_id')]
+        if len(valid) < len(listed) or listed is not sources:
+            text = ("'extra_sources' in config.json must be a list of "
+                    '{"key": "...", "calendar_id": "..."}; what is not like that is ignored')
+            if self.notified.get('extra_sources') != text:
+                logger.error(f"PartnerPlanner bridge: {text}")
+            self._notify_once('extra_sources', text)
+        return valid
 
     def wait(self, seconds):
         """Waits for the next pass and polls for commands. Returns early if one was applied."""
@@ -256,7 +278,9 @@ class Bridge:
             self.sleep(min(left, pause))
             if self.clock() < self.pause_until:
                 continue
-            if self._guard('commands', self.poll_and_apply_commands):
+            # The last poll starts when the pass is due (with a short interval, every one does).
+            deadline = max(end, self.clock() + self.poll_seconds)
+            if self._guard('commands', lambda: self.poll_and_apply_commands(deadline)):
                 return
             if self.last_heartbeat is None or self.clock() - self.last_heartbeat >= HEARTBEAT_EVERY:
                 self._guard('heartbeat', self.heartbeat)
@@ -392,8 +416,12 @@ class Bridge:
 
     # ---- (2) changes made in the app
 
-    def poll_and_apply_commands(self):
-        """Applies what is waiting. True if the calendar has changed."""
+    def poll_and_apply_commands(self, deadline=None):
+        """Applies what is waiting. True if the calendar has changed.
+
+        Stops at `deadline`, so that the next pass isn't held up, and as soon as Google or the app
+        doesn't answer: each further command would wait for its own timeout. What is left
+        comes with the next poll."""
         for command_id, ack in list(self.unacked.items()):
             self._ack(command_id, ack)
         response = self._request('GET', '/commands')
@@ -405,13 +433,20 @@ class Bridge:
         service = self.sync.get_google_service()
         applied = conflicts = 0
         error = None
+        dropped = False
         for command in message.get('commands', []):
+            if deadline is not None and self.clock() >= deadline:
+                break
             try:
                 ack = self._apply(service, command)
             except Exception as e:
                 # Not acknowledged: the app sends it again. The others may still work.
                 error = e
                 logger.warning(f"PartnerPlanner bridge: {command.get('op')} postponed: {_describe(e)}")
+                if isinstance(e, ConnectionError) and not dropped:
+                    dropped = True  # one connection was dropped at once; a new one may do
+                elif _is_unreachable(e):
+                    break
                 continue
             applied += ack['status'] == 'ok'
             conflicts += ack['status'] == 'conflict'
@@ -420,6 +455,8 @@ class Bridge:
                 self._ack(command['id'], ack)
             except AppError as e:
                 error = e
+                if _is_unreachable(e):
+                    break
         if applied or conflicts:
             logger.info(f"PartnerPlanner bridge: {applied} change(s) applied, {conflicts} conflict(s)")
         self.deferred = error

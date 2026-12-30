@@ -12,7 +12,9 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 
+import httplib2
 import requests
+from google.auth.exceptions import TransportError
 from googleapiclient.discovery import build
 from googleapiclient.http import HttpMock
 from jsonschema import Draft202012Validator
@@ -23,6 +25,7 @@ import partnerplanner_bridge as pb
 import sync_calendars
 from test_sync_pingpong import (FakeGoogleEvents, FakeHttpError, FakeICloudCalendar, SandboxSync,
                                 _Exec, cycle, icloud_ics, tick_iso)
+from test_sync_recurring import _icloud_master_ics
 
 CONTRACT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'partnerplanner_contract')
 PP_ID = '01950000-0000-7000-8000-000000000001'
@@ -551,6 +554,55 @@ def test_temporary_problem_is_tried_again_and_holds_up_nothing_else():
     assert s.app.acks[COMMAND_ID % 50]['status'] == 'ok'
 
 
+def many_deletions(s, count=20):
+    s.google.update({f'g{n}': google_event(f'g{n}') for n in range(count)})
+    s.app.commands = [{'id': COMMAND_ID % n, 'op': 'delete', 'googleEventId': f'g{n}',
+                       'baseUpdated': BASE} for n in range(count)]
+
+
+def test_a_batch_stops_when_google_or_the_app_does_not_answer():
+    def slow(s, error, seconds=60):
+        def answer(*args, **kwargs):
+            s.now += seconds
+            raise error
+        return answer
+    for error in (TimeoutError('timed out'), httplib2.ServerNotFoundError(), TransportError(), OSError(113, 'x')):
+        s = Setup(); many_deletions(s)
+        s.events.get = slow(s, error)
+        assert s.bridge.poll_and_apply_commands() is False
+        assert s.now == 60 and s.app.acks == {}, error
+    # A connection that is dropped at once may be the only one, but not twice.
+    s = Setup(); many_deletions(s)
+    s.events.get = slow(s, ConnectionResetError(), 0.1)
+    s.bridge.poll_and_apply_commands()
+    assert round(s.now, 1) == 0.2
+    # The app takes the poll, but not the ack.
+    s = Setup(); many_deletions(s)
+    s.app.replies = [None, requests.ReadTimeout()]
+    assert s.bridge.poll_and_apply_commands() is True
+    assert s.events.writes == ['delete'] and len(s.bridge.unacked) == 1
+    s.bridge.poll_and_apply_commands()
+    assert s.events.writes == ['delete'] * 20 and s.bridge.unacked == {} and len(s.app.acks) == 20
+
+
+def test_a_batch_stops_when_the_next_pass_is_due():
+    s = Setup(); many_deletions(s)
+    get = s.events.get
+    def slow(**kwargs):
+        s.now += 55
+        return get(**kwargs)
+    s.events.get = slow
+    s.bridge.wait(900)
+    assert 900 <= s.now < 960 and 0 < len(s.app.acks) < 20
+    s.bridge.wait(900)
+    assert len(s.app.acks) == 20
+    # Each poll comes when the pass is due: it still does its work.
+    for interval in (20, 60):
+        s = Setup(); many_deletions(s)
+        s.bridge.wait(interval)
+        assert s.now == interval and len(s.app.acks) == 20, interval
+
+
 def test_unknown_operation():
     s = Setup()
     ack = s.bridge._apply(s.sync._google, {'id': COMMAND_ID % 1, 'op': 'run', 'command': 'x'})
@@ -638,6 +690,29 @@ def test_no_problem_of_the_bridge_reaches_the_sync():
     s.bridge.wait(3600)
     s.sync.get_google_service = lambda: 1 / 0
     s.bridge.after_sync()
+
+
+def test_invalid_extra_sources_are_reported_once_and_stop_nothing():
+    work = {'key': 'work', 'calendar_id': 'team'}
+    for value, usable in ((True, 0), (5, 0), ('work', 0), (work, 0), ([work, 'x', {'key': 'y'}, None], 1),
+                          ([work], 1), ([], 0), (None, 0), (False, 0)):
+        s = Setup({'g1': google_event()}, extra_sources=value)
+        for _ in range(2):
+            s.bridge.after_sync()
+        assert len(s.app.sources) == usable and len(s.app.heartbeats) == 2, value
+        told = [n for n in s.notices if "'extra_sources' in config.json must be a list" in n]
+        assert len(s.notices) == len(told) == (0 if value in ([work], [], None, False) else 1), (value, s.notices)
+
+
+def test_running_icloud_series_is_shown_as_from_icloud():
+    s = Setup()
+    start = datetime.now(timezone.utc) - timedelta(days=30)
+    s.icloud._store(_icloud_master_ics('yoga', 'Yoga', ['RRULE:FREQ=WEEKLY'], start))
+    for _ in range(3):
+        cycle(s.sync)
+        s.sync._cleanup_past_events()
+    s.bridge.after_sync()
+    assert [e['origin'] for e in s.app.snapshots[-1]['events']] == ['icloud']
 
 
 def test_heartbeat():
