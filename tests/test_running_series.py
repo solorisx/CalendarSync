@@ -87,7 +87,7 @@ class GoogleEvents(FakeGoogleEvents):
         return found
     def list(self, timeMin=None, timeMax=None, iCalUID=None, **kwargs):
         if 'list' in self.fail and timeMin: raise self.fail['list']
-        items = [copy.deepcopy(e) for e in self.store.values() if e['id'] not in self.hide]
+        items = [copy.deepcopy(e) for e in self.store.values() if iCalUID or e['id'] not in self.hide]
         if iCalUID: items = [e for e in items if e.get('iCalUID') == iCalUID]
         if timeMin:
             low, high = (real.datetime.fromisoformat(t.replace('Z', '+00:00')) for t in (timeMin, timeMax))
@@ -370,6 +370,23 @@ def test_the_state_file_suits_an_older_version_again():
     assert [l for l in w.entries['choir']['recurrence_sig'] if l.startswith('EXDATE')] == exdates
     w.api.hide.clear(); w.go()
     assert w.ic.writes == []
+
+
+def test_a_deletion_also_reaches_a_copy_that_is_missing_from_the_answer():
+    for origin in BOTH:
+        w = World(origin); w.go(days=24)
+        hidden, broken = ((w.ic.hide, (w.ic.fail, 'load', OSError('timed out'))) if origin == 'google'
+                          else (w.api.hide, (w.api.fail, 'get', FakeHttpError(503))))
+        hidden.add(w.uid if origin == 'google' else w.gid)
+        w.remove(origin)
+        broken[0][broken[1]] = broken[2]
+        if origin == 'google':
+            assert sum(r['errors'] for r in w.once() if r) == 1, 'a failed deletion counts'
+            assert len(w.entries) == 1, 'and is tried again'
+        broken[0].clear()
+        w.go()
+        hidden.clear(); w.go()
+        assert w.titles() == ([], []), (origin, w.titles())
 
 
 def test_an_unexpected_answer_is_no_deletion():

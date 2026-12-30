@@ -1370,6 +1370,20 @@ class CalendarSync:
                         logger.debug(f"    Error parsing iCloud event: {e}")
                     if found:
                         break
+                if not found and event_info.get('icloud_url'):
+                    # A series that is over, or missing from the answer. If the lookup fails,
+                    # the entry stays, or the copy would be taken for a new event later.
+                    icloud_event = self._find_icloud_series(icloud_calendar, target_uid, event_info)
+                    if icloud_event is not None:
+                        icloud_event.delete()
+                        deleted_count += 1
+                        deleted_events.append({
+                            'title': event_info['title'],
+                            'start': event_info.get('start', 'unknown')
+                        })
+                        logger.info(f"Deleted from iCloud: {event_info['title']}")
+                        del self.state['synced_events'][event_id]
+                        found = True
                 if not found:
                     logger.warning(f"Could not find event {event_id} in iCloud to delete")
                     # Remove from state anyway to avoid retrying
@@ -1377,6 +1391,7 @@ class CalendarSync:
                         del self.state['synced_events'][event_id]
             except Exception as e:
                 logger.error(f"Error deleting event {event_id}: {e}")
+                error_count += 1
 
         if updated_count > 0:
             logger.info(f"Updated {updated_count} event(s) in iCloud")
@@ -2272,6 +2287,10 @@ class CalendarSync:
                 # event_id is the iCalUID (iCloud UID); look up Google's own event ID
                 # from the already-fetched google events map (keyed by iCalUID)
                 g_event = existing_google_events.get(event_id)
+                if not g_event and self.state['synced_events'][event_id].get('series_seen'):
+                    # Over, or missing from the answer
+                    g_event = self._find_google_series(
+                        google_service, event_id, self.state['synced_events'][event_id])
                 if not g_event:
                     logger.warning(f"Could not find Google event for iCalUID {event_id}, skipping delete")
                     del self.state['synced_events'][event_id]
@@ -2292,6 +2311,7 @@ class CalendarSync:
             except Exception as e:
                 # Event might already be deleted or not found - keep in state to retry later
                 logger.warning(f"Could not delete event {event_id} from Google: {e}")
+                error_count += 1
 
         if updated_count > 0:
             logger.info(f"Updated {updated_count} event(s) in Google")
