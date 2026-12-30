@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "id": "01950000-0000-7000-8000-000000000010",
+      "op": "create",
+      "ppEventId": "01950000-0000-7000-8000-000000000001",
+      "event": {
+        "summary": "Dinner",
+        "description": null,
+        "location": "Luigi",
+        "start": {
+          "dateTime": "2026-03-14T18:30:00.000Z"
+        },
+        "end": {
+          "dateTime": "2026-03-14T21:00:00.000Z",
+          "timeZone": "Europe/Zurich"
+        },
+        "recurrence": ["RRULE:FREQ=MONTHLY;BYDAY=2SA"]
+      }
+    }
+  ]
+}

@@ -15,6 +15,20 @@ CalendarSync2 is a bidirectional calendar synchronization service that runs in D
   - Maintains sync state to avoid duplicate event creation
   - Sends notifications on sync completion or errors
 
+- `partnerplanner_bridge.py` - Optional bridge to the PartnerPlanner app, off unless `config.json`
+  has a `partnerplanner` block **and** `PARTNERPLANNER_TOKEN` is set. `main()` imports it only then.
+  - It reads and writes the paired Google calendar only. iCloud follows through the normal pass.
+  - Its public methods (`after_sync`, `wait`) never raise: a bridge problem must not stop the sync.
+    It must not delay it either: a batch of commands ends when Google or the app doesn't answer,
+    and when the next pass is due (but gets at least one poll interval).
+  - The messages are defined by `tests/partnerplanner_contract/`, a copy of `packages/shared/bridge/`
+    in the PartnerPlanner repository. Change them there first.
+
+### Time Zones
+A recurring series is written with its own zone (`TZID` + `VTIMEZONE` in iCloud, `timeZone` in Google),
+because its rule repeats in wall-clock time. Single events are written in UTC. See `_google_start_end`
+and `_google_times`.
+
 ### State Management
 The application uses three persistent files in `/app/data/`:
 - `config.json` - Calendar credentials and configuration
@@ -33,6 +47,31 @@ Events are tracked by their actual UID (no prefixes) to prevent duplicates. Each
   the marker that identifies it as already-synced, so the next pass re-creates it
   on the other side as a duplicate. Absent on entries written by older versions,
   which fall back to `start`.
+
+- `series_seen` - only on recurring series: when a window query (of either calendar) last
+  returned it. `end` is the end of the FIRST occurrence, so it can't age out a series; the
+  entry stays until neither side has returned the series for a day. Never compute from the
+  rule whether a series is over: exceptions, moved occurrences and time zones make that wrong.
+- `icloud_url` - the address of a series in iCloud, to look it up directly.
+- `google_edit_pending` - set before an edit made in Google is written to iCloud, removed when that
+  worked. Until then an edit in iCloud must not be written back: it would undo the one in Google.
+- `icloud_edit_pending` - writing an edit made in iCloud to Google failed. If Google's version then
+  overwrites it, that is reported.
+
+A series with `series_seen` that is missing from a window query is looked up (`_find_google_series`,
+`_find_icloud_series`). Only a definite "not found" deletes it on the other side. In iCloud a 404 is
+not definite, because caldav rewrites addresses ("%2F"): `_list_icloud` has to confirm it from the
+whole calendar, and raises if that list lacks a series the window query has just returned. If it still
+exists, it goes through the normal update path, so that "delete this and all following" reaches
+the other calendar. An error means doubt: leave it alone and ask again in the next pass. If the
+query for the *other* calendar's events fails, the pass adds (and, towards Google, deletes) nothing.
+
+`recurrence_sig` is compared with `_recurrence_changed`: cancelled occurrences drop out of Google's
+answer once they are older than the window, which must not bring them back in iCloud. The baseline
+follows what drops out, so that an older version can go on with the same state file.
+
+Entries of running series that older versions have dropped are recorded again by the first pass,
+without writing anything. They get source "google", also if the series came from iCloud.
 
 Write-back-related keys:
 - `writeback_denied` - set when a one-way source calendar rejected a patch (read-only
@@ -72,7 +111,8 @@ for a user edit. A write-back also refreshes `recurrence_sig`, or the forward pa
 phantom recurrence change and bounces a spurious update back.
 
 Conflict rule: if both sides changed within one interval, the Google-side edit wins, because
-`run_sync` runs the Google → iCloud pass first.
+`run_sync` runs the Google → iCloud pass first. The same if one of the edits is still pending
+(`google_edit_pending`); `_report_conflict` tells the user.
 
 ## Development Commands
 
@@ -113,6 +153,13 @@ docker-compose up -d --build
    ```bash
    docker-compose up -d
    ```
+
+### Automated Tests
+No network, no credentials:
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+for t in tests/test_*.py; do python3 "$t" || break; done
+```
 
 ### Testing Locally (Outside Docker)
 ```bash
@@ -167,7 +214,9 @@ docker-compose exec calendar-sync python sync_once.py
 ### Error Handling & Notifications
 - Individual event failures don't stop the sync process
 - Failed events are logged but sync continues
-- Error notifications are sent only once per unique error (prevents spam)
+- Error notifications are sent only once per unique error (prevents spam); events that fail in
+  every pass are reported again only when their number changes (`last_error_count` in the state)
+- Every failed add or update must count in `errors`, or nobody notices
 - Success notifications are sent only when events are added or deleted
 - Notifications include detailed event information:
   - Event titles and dates (up to 5 events per category)
@@ -178,7 +227,7 @@ docker-compose exec calendar-sync python sync_once.py
 ntfy can only report failures the sync is alive enough to report; it says nothing when the
 process is stuck, killed, or the host is down. `ping_healthchecks()` covers that gap when
 `config.json` sets `healthchecks_url`: `/start` at the top of `run_sync`, the plain URL on
-success, `/fail` on exception, with the run summary or error as the body.
+success, `/fail` on exception or if an event failed, with the run summary or error as the body.
 
 Two rules that are easy to break:
 - The `/fail` ping is **not** de-duplicated the way the ntfy error notification is. If it
@@ -189,7 +238,7 @@ Two rules that are easy to break:
 
 ### Network Timeouts
 `HTTP_TIMEOUT` (connect, read) must be passed to every requests-based call: the ntfy POST,
-the healthchecks pings, and both `caldav.DAVClient` constructions (`sync_calendars.py` and
+the healthchecks pings, the bridge (`TIMEOUT` there, from the same variable), and both `caldav.DAVClient` constructions (`sync_calendars.py` and
 `reconcile.py`). Both libraries default to no timeout, and `main()` is a single-threaded
 loop, so one stalled connection freezes syncing indefinitely while the container still
 reports "Up" — this happened in prod for 9 days. Google API calls are already bounded by
@@ -217,6 +266,7 @@ Changes to these files are immediately visible in the container:
 Rebuild the container when modifying:
 - `sync_calendars.py`
 - `sync_once.py`
+- `partnerplanner_bridge.py`
 - `requirements.txt`
 - `Dockerfile`
 

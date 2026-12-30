@@ -12,6 +12,7 @@ Run:  python3 tests/test_sync_recurring.py
 import os
 import sys
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # tests dir (sibling imports)
@@ -250,6 +251,117 @@ def test_writeback_of_recurring_google_event_keeps_signature_in_step():
         gr, ir = cycle(s)
         assert gr["updated"] == 0 and ir.get("writeback", 0) == 0, \
             f"phantom recurrence change bounced back: {gr} {ir}"
+
+
+# ----------------------------- series and daylight saving time --------------
+def _zurich_series(gid="gid_choir", recurrence=("RRULE:FREQ=WEEKLY",)):
+    return {gid: {"id": gid, "iCalUID": gid + "@google.com", "summary": "Choir",
+                  "recurrence": list(recurrence),
+                  "start": {"dateTime": "2026-03-02T19:00:00+01:00", "timeZone": "Europe/Zurich"},
+                  "end": {"dateTime": "2026-03-02T20:00:00+01:00", "timeZone": "Europe/Zurich"},
+                  "updated": "2026-01-01T00:00:00Z"}}
+
+
+def _wall_clock(ve, n):
+    """The local time of the nth occurrence, as a calendar shows it."""
+    from dateutil.rrule import rrulestr
+    start = ve.get("dtstart").dt
+    rule = rrulestr(ve.get("rrule").to_ical().decode(), dtstart=start.replace(tzinfo=None))
+    zone = ZoneInfo(ve.get("dtstart").params.get("TZID", "UTC"))
+    return rule[n].replace(tzinfo=zone).astimezone(ZoneInfo("Europe/Zurich")).hour
+
+
+def test_google_series_keeps_its_wall_clock_in_icloud():
+    """In UTC, a 19:00 series would be shown at 20:00 from the end of March on."""
+    ic = FakeICloudCalendar()
+    cycle(SandboxSync(_zurich_series(), ic))
+    ve = _one_icloud_vevent(ic)
+    assert [_wall_clock(ve, n) for n in (0, 8, 40)] == [19, 19, 19]
+    ics = next(iter(ic.store.values())).decode()
+    assert "DTSTART;TZID=Europe/Zurich:20260302T190000" in ics
+    assert ics.count("BEGIN:VTIMEZONE") == 1 and "TZID:Europe/Zurich" in ics
+
+
+def test_single_google_event_stays_in_utc():
+    g = _zurich_series(); del g["gid_choir"]["recurrence"]
+    ic = FakeICloudCalendar()
+    cycle(SandboxSync(g, ic))
+    ics = next(iter(ic.store.values())).decode()
+    assert "DTSTART:20260302T180000Z" in ics and "VTIMEZONE" not in ics
+
+
+def test_cancelled_occurrence_matches_the_series_time_zone():
+    g = _zurich_series()
+    g.update(_cancelled_exception("ex1", "gid_choir", "2026-04-06T17:00:00Z"))
+    ic = FakeICloudCalendar()
+    s = SandboxSync(g, ic)
+    cycle(s)
+    assert "EXDATE;TZID=Europe/Zurich:20260406T190000" in next(iter(ic.store.values())).decode()
+    for _ in range(3):
+        gr, ir = cycle(s)
+        assert gr["updated"] == 0 and ir.get("writeback", 0) == 0, f"ping-pong: {gr} {ir}"
+
+
+def test_icloud_series_keeps_its_time_zone_in_google():
+    ic = FakeICloudCalendar()
+    ic._store(_icloud_master_ics("icloud-choir", "Choir", ["RRULE:FREQ=WEEKLY"],
+                                 datetime(2026, 3, 2, 19, tzinfo=ZoneInfo("Europe/Zurich"))))
+    g = {}
+    s = SandboxSync(g, ic)
+    cycle(s)
+    expected = {"dateTime": "2026-03-02T19:00:00+01:00", "timeZone": "Europe/Zurich"}
+    assert next(iter(g.values()))["start"] == expected
+    ic.user_edit("icloud-choir", "Choir (new)")
+    cycle(s)
+    event = next(iter(g.values()))
+    assert event["summary"] == "Choir (new)" and event["start"] == expected
+
+
+def test_writeback_of_an_old_utc_series_keeps_the_zone_in_google():
+    """Copies written before the fix are in UTC. Editing one must not move the original."""
+    g = _zurich_series()
+    ic = FakeICloudCalendar(bump_on_update=False)
+    s = SandboxSync(g, ic)
+    cycle(s); cycle(s)
+    [uid] = ic.store
+    cal = Calendar.from_ical(_icloud_master_ics(uid, "Choir (new)", ["RRULE:FREQ=WEEKLY"],
+                                                datetime(2026, 3, 2, 18, tzinfo=timezone.utc)))
+    cal.walk("VEVENT")[0].add("last-modified", datetime(2026, 6, 1, tzinfo=timezone.utc))
+    ic.store[uid] = cal.to_ical()
+    _, ir = cycle(s)
+    assert ir["writeback"] == 1
+    assert g["gid_choir"]["summary"] == "Choir (new)"
+    assert g["gid_choir"]["start"] == {"dateTime": "2026-03-02T19:00:00+01:00", "timeZone": "Europe/Zurich"}
+
+
+def test_google_edit_of_an_old_utc_copy_keeps_the_zone_in_icloud():
+    """The same the other way round: the original is in iCloud, its old copy in Google in UTC."""
+    ic = FakeICloudCalendar()
+    ic._store(_icloud_master_ics("icloud-choir", "Choir", ["RRULE:FREQ=WEEKLY"],
+                                 datetime(2026, 3, 2, 19, tzinfo=ZoneInfo("Europe/Zurich"))))
+    g = {}
+    s = SandboxSync(g, ic)
+    cycle(s); cycle(s)
+    [event] = g.values()
+    event.update(summary="Choir (new)", updated="2026-06-01T00:00:00Z",
+                 start={"dateTime": "2026-03-02T18:00:00Z", "timeZone": "UTC"},
+                 end={"dateTime": "2026-03-02T19:00:00Z", "timeZone": "UTC"})
+    cycle(s)
+    assert ic.summary_of("icloud-choir") == "Choir (new)"
+    assert "DTSTART;TZID=Europe/Zurich:20260302T190000" in ic.store["icloud-choir"].decode()
+
+
+def test_vtimezone_matches_the_zone():
+    from sync_calendars import _vtimezone
+    for name in ("Europe/Zurich", "America/New_York", "Australia/Sydney", "Asia/Tokyo"):
+        cal = Calendar(); cal.add_component(_vtimezone(name, 2025))
+        from dateutil.tz import tzical
+        import io
+        parsed = tzical(io.StringIO(cal.to_ical().decode())).get(name)
+        for day in range(0, 2000, 5):
+            at = datetime(2026, 1, 1, 12) + timedelta(days=day)
+            assert at.replace(tzinfo=parsed).utcoffset() == at.replace(tzinfo=ZoneInfo(name)).utcoffset(), \
+                f"{name} {at}"
 
 
 def _run_all():

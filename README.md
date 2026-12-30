@@ -101,7 +101,7 @@ self-hosted instance - any ping URL works):
 ```
 
 Each sync pings `/start` when it begins, the plain URL when it succeeds, and `/fail` when
-it raises, with the run summary or error as the ping body, so the event log on
+it raises or when an event could not be carried over, with the run summary or error as the ping body, so the event log on
 healthchecks.io shows what each run did. If the success ping stops arriving,
 healthchecks.io alerts you by its own schedule, from outside the machine that is stuck.
 
@@ -132,7 +132,10 @@ authoritative and discard edits made on the copy.
 
 **Conflict rule:** if the same event is edited on *both* sides within one sync interval,
 the **Google-side edit wins** — the Google → iCloud pass runs first, and the losing edit is
-overwritten rather than bounced back and forth.
+overwritten rather than bounced back and forth. The winner replaces the other side with all its
+fields: title, description, times and, for a series, the rule. The same holds if an edit could not be
+carried over at first (say, iCloud refused it) and the other side is edited meanwhile: the version in
+Google is kept, and you are told.
 
 Write-backs are reported separately in notifications, prefixed with `↩`.
 
@@ -179,6 +182,50 @@ configurable title **prefix** so you can tell it apart from your regular events:
 > Note: because mirrored events exist only in iCloud (by design), the standalone
 > `reconcile.py` audit lists them under their own "Mirrored (ok)" heading rather than
 > counting them as drift.
+
+#### PartnerPlanner bridge
+
+Optional, and **off by default**. [PartnerPlanner](https://github.com/solorisx/PartnerPlanner) is a
+planner app for couples that shows the paired calendar and can change it. The bridge sends the app
+what is in your paired **Google** calendar, and applies changes made in the app to it; the normal
+sync carries them over to iCloud. The app gets no Google or iCloud credentials.
+
+1. In PartnerPlanner, create a bridge (Settings → Calendar). It shows a token once, and a config block.
+2. Put the token into `.env` next to `docker-compose.yml` on the machine that runs the container
+   (`deploy.sh` doesn't copy that file):
+   ```
+   PARTNERPLANNER_TOKEN=ppb_...
+   ```
+3. Add the block to `data/config.json`:
+   ```json
+   "partnerplanner": {
+     "base_url": "https://your-app.example.com",
+     "command_poll_seconds": 60,
+     "window_past_days": 90,
+     "window_future_days": 730,
+     "extra_sources": []
+   }
+   ```
+4. Recreate the container: `docker-compose up -d --build`. The log says "PartnerPlanner bridge is on".
+
+Without the block, or without the token, nothing changes: the module isn't used and the main loop is
+the same as before. To switch it off again, remove the block or set `"enabled": false`, and restart.
+
+- **What is sent:** title, description, location, times, recurrence and IDs of the events in the
+  window. No attendees and nothing else. The calendar is always `google_calendar_id`; one-way
+  mirrored calendars are not included.
+- **What the app can do:** create, change and delete events in that calendar, also single occurrences
+  of a series. If the event was changed in the calendar since the app last saw it, the calendar wins.
+- **How often:** it asks for changes every `command_poll_seconds` (at least 30), and starts a sync pass
+  right after applying one. If the app can't be reached, it asks less often and tells you once.
+  If Google or the app stops answering, the remaining changes wait for the next poll, so that the
+  calendar sync keeps its rhythm.
+- **`extra_sources`** (optional): other Google calendars that the app shows as "busy", e.g.
+  `{"key": "work", "calendar_id": "...", "name": "Work"}`. Their titles and locations are not sent
+  unless you add `"details": true`. Entries without `key` or `calendar_id` are ignored, and you are
+  told once.
+- **Limits of the sync also apply here:** location and changes to a single occurrence stay in Google
+  and don't reach iCloud (a cancelled occurrence does).
 
 ### 5. Initial Authentication
 
@@ -277,7 +324,8 @@ Then restart: `docker-compose restart`
    - Sent only when events are added or deleted
    - Includes event names and dates
    - Shows up to 5 events per category
-   - Errors are reported only once (no spam)
+   - Errors are reported only once (no spam). An event that can't be synced is tried again in
+     every pass, but reported again only when the number of such events changes
 
 ### Deletion Propagation
 
@@ -291,6 +339,47 @@ Recurring events sync as **real recurring series** (they carry their `RRULE`), s
 weekly meeting is a single recurring event on both sides — not dozens of copies.
 Deleting a single occurrence propagates as an exclusion (`EXDATE`). Editing or moving a
 *single* occurrence of a series (an override) is not synced separately in this version.
+
+Series keep their time zone on both sides, so a 19:00 event stays at 19:00 when daylight saving time
+changes. Copies written by versions before this fix are in UTC and move by an hour; each one is
+corrected the next time its original is edited.
+
+Edits and deletions of a series reach the other calendar also long after its first occurrence.
+Ending a series ("delete this and all following") counts as an edit. A series that is over stays
+in both calendars.
+
+Before a series is deleted in Google because it is gone from iCloud, the sync looks for it twice: at
+its address, and in the list of the whole calendar. If one of the two finds it or fails, nothing is
+deleted and the next pass asks again.
+
+Switching off "repeat" for a series in iCloud does not reach Google, where it goes on repeating.
+Change it in Google instead, or end the series.
+
+**Updating from a version that stopped following a series two days after its first occurrence.**
+Differences that arose in the meantime stay until the next edit, and then the edited side overwrites
+the other with all its fields. An end that was set only in Google, for example, is lost if you then
+change the title on the iPhone. So compare the calendars *before* the new version starts:
+
+```bash
+docker-compose down
+cp data/sync_state.json data/sync_state.before-update.json
+git pull
+docker-compose build
+docker-compose run --rm calendar-sync python reconcile.py   # changes nothing in the calendars
+# correct each reported difference by hand, on both sides, and run it again until none is left
+docker-compose up -d
+```
+
+- `reconcile.py` compares the occurrences of a series from yesterday on, so another spelling of the
+  same rule is not reported. A copy in UTC (see above) is: its times are wrong for part of the year.
+- The first sync then adds, changes and deletes nothing. The exception is a series that was deleted on
+  one side only: it is listed as missing there, and unless you delete it on the other side too, it
+  comes back.
+- Running series from iCloud count as Google's from then on: delete them in Google to have them
+  deleted on both sides.
+- To go back to the older version, keep the current `sync_state.json`. The copy is for the case that
+  the file gets damaged. Don't restore it weeks later: the older version would then take
+  occurrences cancelled long ago for a change, and they would reappear in iCloud (in the past).
 
 **One-time cutover after upgrading:** earlier versions expanded recurring series into many
 per-occurrence copies. After upgrading, each series becomes one recurring event, but the old
@@ -467,6 +556,7 @@ CalendarSync/
 │   └── sync_state.json  # Sync state tracking
 ├── sync_calendars.py    # Main sync service
 ├── sync_once.py         # One-time sync script
+├── partnerplanner_bridge.py # Optional PartnerPlanner bridge (off by default)
 ├── initial_auth.py      # OAuth setup helper
 ├── docker-compose.yml   # Docker configuration
 ├── Dockerfile           # Container definition
