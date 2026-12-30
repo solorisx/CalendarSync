@@ -16,4 +16,6 @@ services:
       # carry RRULE, so the window no longer bounds recurrence expansion).
       - SYNC_PAST_DAYS=${SYNC_PAST_DAYS:-1}
       - SYNC_FUTURE_DAYS=${SYNC_FUTURE_DAYS:-1825}
+      # Only for the optional PartnerPlanner bridge (see README). Set it in .env.
+      - PARTNERPLANNER_TOKEN=${PARTNERPLANNER_TOKEN:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}

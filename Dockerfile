@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY sync_calendars.py .
 COPY sync_once.py .
 COPY reconcile.py .
+COPY partnerplanner_bridge.py .
 
 # Create volume mount points
 VOLUME ["/app/data"]
