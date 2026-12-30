@@ -19,6 +19,8 @@ CalendarSync2 is a bidirectional calendar synchronization service that runs in D
   has a `partnerplanner` block **and** `PARTNERPLANNER_TOKEN` is set. `main()` imports it only then.
   - It reads and writes the paired Google calendar only. iCloud follows through the normal pass.
   - Its public methods (`after_sync`, `wait`) never raise: a bridge problem must not stop the sync.
+    It must not delay it either: a batch of commands ends when Google or the app doesn't answer,
+    and when the next pass is due (but gets at least one poll interval).
   - The messages are defined by `tests/partnerplanner_contract/`, a copy of `packages/shared/bridge/`
     in the PartnerPlanner repository. Change them there first.
 
@@ -45,6 +47,24 @@ Events are tracked by their actual UID (no prefixes) to prevent duplicates. Each
   the marker that identifies it as already-synced, so the next pass re-creates it
   on the other side as a duplicate. Absent on entries written by older versions,
   which fall back to `start`.
+
+- `series_seen` - only on recurring series: when a window query (of either calendar) last
+  returned it. `end` is the end of the FIRST occurrence, so it can't age out a series; the
+  entry stays until neither side has returned the series for a day. Never compute from the
+  rule whether a series is over: exceptions, moved occurrences and time zones make that wrong.
+- `icloud_url` - the address of a series in iCloud, to look it up directly.
+
+A series with `series_seen` that is missing from a window query is looked up (`_find_google_series`,
+`_find_icloud_series`). Only a definite "not found" deletes it on the other side. If it still
+exists, it goes through the normal update path, so that "delete this and all following" reaches
+the other calendar. An error means doubt: leave it alone and ask again in the next pass. If the
+query for the *other* calendar's events fails, the pass adds (and, towards Google, deletes) nothing.
+
+`recurrence_sig` is compared with `_recurrence_changed`: cancelled occurrences drop out of Google's
+answer once they are older than the window, which must not bring them back in iCloud.
+
+Entries of running series that older versions have dropped are recorded again by the first pass,
+without writing anything. They get source "google", also if the series came from iCloud.
 
 Write-back-related keys:
 - `writeback_denied` - set when a one-way source calendar rejected a patch (read-only
@@ -208,7 +228,7 @@ Two rules that are easy to break:
 
 ### Network Timeouts
 `HTTP_TIMEOUT` (connect, read) must be passed to every requests-based call: the ntfy POST,
-the healthchecks pings, and both `caldav.DAVClient` constructions (`sync_calendars.py` and
+the healthchecks pings, the bridge (`TIMEOUT` there, from the same variable), and both `caldav.DAVClient` constructions (`sync_calendars.py` and
 `reconcile.py`). Both libraries default to no timeout, and `main()` is a single-threaded
 loop, so one stalled connection freezes syncing indefinitely while the container still
 reports "Up" — this happened in prod for 9 days. Google API calls are already bounded by

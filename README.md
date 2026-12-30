@@ -215,9 +215,12 @@ the same as before. To switch it off again, remove the block or set `"enabled": 
   of a series. If the event was changed in the calendar since the app last saw it, the calendar wins.
 - **How often:** it asks for changes every `command_poll_seconds` (at least 30), and starts a sync pass
   right after applying one. If the app can't be reached, it asks less often and tells you once.
+  If Google or the app stops answering, the remaining changes wait for the next poll, so that the
+  calendar sync keeps its rhythm.
 - **`extra_sources`** (optional): other Google calendars that the app shows as "busy", e.g.
   `{"key": "work", "calendar_id": "...", "name": "Work"}`. Their titles and locations are not sent
-  unless you add `"details": true`.
+  unless you add `"details": true`. Entries without `key` or `calendar_id` are ignored, and you are
+  told once.
 - **Limits of the sync also apply here:** location and changes to a single occurrence stay in Google
   and don't reach iCloud (a cancelled occurrence does).
 
@@ -336,6 +339,18 @@ Deleting a single occurrence propagates as an exclusion (`EXDATE`). Editing or m
 Series keep their time zone on both sides, so a 19:00 event stays at 19:00 when daylight saving time
 changes. Copies written by versions before this fix are in UTC and move by an hour; each one is
 corrected the next time its original is edited.
+
+Edits and deletions of a series reach the other calendar also long after its first occurrence.
+Ending a series ("delete this and all following") counts as an edit. A series that is over stays
+in both calendars.
+
+**After updating from a version that stopped following a series two days after its first
+occurrence:** the first sync changes nothing in either calendar. What was edited on one side only
+in the meantime stays different until the next edit: whichever side is edited then wins with all its
+fields. To see such differences beforehand, run `docker-compose run --rm calendar-sync python
+reconcile.py`. A series that was deleted on one side only shortly before the update may appear there
+once more; delete it again. Running series from iCloud count as Google's from then on: delete them
+in Google to have them deleted on both sides.
 
 **One-time cutover after upgrading:** earlier versions expanded recurring series into many
 per-occurrence copies. After upgrading, each series becomes one recurring event, but the old
