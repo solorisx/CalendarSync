@@ -5,7 +5,8 @@ Calendar Reconciliation Tool
 Compares events between Google Calendar and iCloud to identify:
 - Events present in Google but missing in iCloud
 - Events present in iCloud but missing in Google
-- Events present in both but with mismatched content (title, start, end)
+- Events present in both but with mismatched content (title, start, end, all-day or timed,
+  and for series the occurrences from yesterday on)
 - Sync state entries for events that no longer exist in either calendar
 
 Run inside the Docker container:
@@ -21,8 +22,10 @@ import sys
 import json
 import pickle
 import logging
+import re
 from io import StringIO
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
+from dateutil.rrule import rruleset, rrulestr
 from icalendar import Calendar
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
@@ -31,7 +34,7 @@ import caldav
 
 # Reuse the sync engine's own derivations rather than re-deriving them here. Every
 # rule this file duplicated eventually drifted from the thing it was auditing.
-from sync_calendars import CalendarSync, ONEWAY_UID_RE, HTTP_TIMEOUT
+from sync_calendars import CalendarSync, ONEWAY_UID_RE, HTTP_TIMEOUT, _named_zone
 
 # ---------------------------------------------------------------------------
 # Config / paths (same as sync_calendars.py)
@@ -148,6 +151,7 @@ def fetch_google_events(service, calendar_id, time_min, time_max):
             timeMin=time_min,
             timeMax=time_max,
             singleEvents=False,  # compare recurring MASTERS, matching the sync engine
+            showDeleted=True,  # cancelled occurrences, which are an EXDATE in iCloud
             pageToken=page_token,
         ).execute()
         items = result.get('items', [])
@@ -257,6 +261,95 @@ def icloud_event_times(component):
     return start, end
 
 
+def is_all_day(value):
+    """Whether a start is a day. iCloud sometimes returns one as a midnight without a zone."""
+    return not isinstance(value, datetime) or (value.tzinfo is None and value.time() == time(0))
+
+
+def occurrences(start, zone, lines, since, until):
+    """The starts of an event between two instants, as a set: dates, or instants in UTC.
+
+    Series are compared by this and not by their rules, because the same rule can be written
+    in many ways (order of its parts, UNTIL in UTC or local time, several EXDATE lines).
+    A series that repeats in another time zone does differ: it moves when DST changes.
+    Older cancelled occurrences are left out, because Google doesn't list them any more."""
+    all_day = is_all_day(start)
+    if not isinstance(start, datetime):
+        start = datetime.combine(start, time(0))
+    local = start.replace(tzinfo=None)
+
+    def to_utc(at):
+        return at.replace(tzinfo=timezone.utc if all_day else zone).astimezone(timezone.utc)
+
+    def to_local(key):
+        day, at = key
+        return at.replace(tzinfo=None) if day or all_day else at.astimezone(zone).replace(tzinfo=None)
+
+    def until_as_local(match):
+        value = match.group(1)
+        if 'T' not in value:
+            return f"UNTIL={value}T235959"
+        if value.endswith('Z') and not all_day:
+            at = datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            value = at.astimezone(zone).strftime("%Y%m%dT%H%M%S")
+        return f"UNTIL={value.rstrip('Z')}"
+
+    rules = rruleset()
+    has_rule = False
+    for line in lines:
+        name, _, value = line.partition(':')
+        name = name.split(';')[0].upper()
+        if name == 'RRULE':
+            has_rule = True
+            rules.rrule(rrulestr(re.sub(r'UNTIL=(\w+)', until_as_local, value.upper()), dtstart=local))
+        elif name == 'RDATE':
+            for key in CalendarSync._exdates([re.sub('^RDATE', 'EXDATE', line, flags=re.I)]):
+                rules.rdate(to_local(key))
+        elif name == 'EXDATE':
+            for key in CalendarSync._exdates([line]):
+                rules.exdate(to_local(key))
+    if not has_rule:
+        rules.rdate(local)
+    found = set()
+    for at in rules:
+        instant = to_utc(at)
+        if instant > until:
+            break
+        if instant >= since:
+            found.add(at.date().isoformat() if all_day else instant.strftime('%Y-%m-%dT%H:%MZ'))
+    return found
+
+
+def compare_repetition(g_event, cancelled, component, since, until):
+    """What differs between two events in how they repeat, or None."""
+    g_lines = list(g_event.get('recurrence') or []) + cancelled
+    i_lines = CalendarSync._extract_ical_recurrence(component)
+    g_value, i_value = g_event['start'], component.get('dtstart')
+    if not (g_lines or i_lines) or i_value is None:
+        return None
+    shown = f"Google={g_lines or 'once'} iCloud={i_lines or 'once'}"
+    if 'date' in g_value:
+        g_start, g_zone = datetime.fromisoformat(g_value['date']).date(), timezone.utc
+    else:
+        g_start = datetime.fromisoformat(g_value['dateTime'].replace('Z', '+00:00'))
+        g_zone = _named_zone(g_value.get('timeZone')) or timezone.utc
+        g_start = g_start.astimezone(g_zone)
+    i_start, i_zone = i_value.dt, timezone.utc
+    if isinstance(i_start, datetime) and i_start.tzinfo is not None:
+        i_zone = _named_zone(i_value.params.get('TZID')) or i_start.tzinfo
+        i_start = i_start.astimezone(i_zone)
+    try:
+        google = occurrences(g_start, g_zone, g_lines, since, until)
+        icloud = occurrences(i_start, i_zone, i_lines, since, until)
+    except Exception as e:
+        # Can't be expanded here: then only the same text is known to be the same.
+        return None if sorted(g_lines) == sorted(i_lines) else f"repeats: {shown} (not compared: {e})"
+    if google == icloud:
+        return None
+    first = min(google ^ icloud)
+    return f"repeats: {shown}; first difference {first}, only in {'Google' if first in google else 'iCloud'}"
+
+
 # ---------------------------------------------------------------------------
 # Main reconciliation logic
 # ---------------------------------------------------------------------------
@@ -321,7 +414,14 @@ def reconcile():
     # function means the two can never disagree again.
     google_by_uid = {}
     google_state_key = {}    # canonical UID → key this event has in sync state
+    cancelled = {}           # Google id of a series → EXDATE lines, as in the sync
     for ev in google_events_list:
+        original = ev.get('originalStartTime') or {}
+        if ev.get('status') == 'cancelled' and ev.get('recurringEventId') and original:
+            cancelled.setdefault(ev['recurringEventId'], []).append(
+                CalendarSync._google_exdate_line(original.get('dateTime') or original.get('date')))
+        if ev.get('status') == 'cancelled' or ev.get('recurringEventId'):
+            continue  # changed single occurrences are not synced
         raw_uid = ev.get('iCalUID', ev['id'])
         canon = canonical_uid(sync._icloud_uid_for_google_event(ev, icloud_raw))
         google_by_uid[canon] = ev
@@ -386,6 +486,13 @@ def reconcile():
                 mismatches.append(f"start: Google={g_start} iCloud={i_start}")
             if g_end != i_end:
                 mismatches.append(f"end:   Google={g_end} iCloud={i_end}")
+            g_all_day = 'date' in g_ev['start']
+            if i_comp.get('dtstart') and g_all_day != is_all_day(i_comp.get('dtstart').dt):
+                mismatches.append(f"all-day: only in {'Google' if g_all_day else 'iCloud'}")
+            if g_start == i_start:
+                repetition = compare_repetition(g_ev, cancelled.get(g_ev['id'], []), i_comp, start_dt, end_dt)
+                if repetition:
+                    mismatches.append(repetition)
 
             if mismatches:
                 in_both_mismatch.append((uid, g_ev, i_comp, mismatches))
@@ -609,7 +716,7 @@ def list_fanout():
     time_min = (now - timedelta(days=past)).isoformat().replace('+00:00', 'Z')
     time_max = (now + timedelta(days=future)).isoformat().replace('+00:00', 'Z')
     google = fetch_google_events(get_google_service(), config['google_calendar_id'], time_min, time_max)
-    g_by_uid = {e.get('iCalUID', e['id']): e for e in google}
+    g_by_uid = {e.get('iCalUID', e['id']): e for e in google if e.get('status') != 'cancelled'}
 
     groups = defaultdict(list)
     for k in fanout_keys:

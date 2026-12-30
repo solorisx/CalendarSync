@@ -85,6 +85,26 @@ def test_failed_sync_pings_fail_with_error_body():
     assert b"caldav exploded" in fake.calls[-1]["data"], "fail ping should carry the error"
 
 
+def test_events_that_could_not_be_synced_ping_fail_and_are_reported_once():
+    """The pass goes on, but the calendars stay different: that isn't a success."""
+    s = _sync(google_events={"gid_evt1abc": gevent(START + timedelta(days=2))})
+    told = []
+    s.send_notification = lambda title, text: told.append(text)
+    s._icloud.save_event = lambda data: (_ for _ in ()).throw(ValueError("refused"))
+    fake, sleep = FakePost(), sync_calendars.time.sleep
+    sync_calendars.time.sleep = lambda seconds: None
+    try:
+        for _ in range(3):
+            assert _patched(fake, s.run_sync) is True
+        assert fake.urls == [HC + "/start", HC + "/fail"] * 3, fake.urls
+        assert b"1 errors" in fake.calls[-1]["data"] and len(told) == 1, told
+        del s._icloud.save_event
+        _patched(fake, s.run_sync)
+        assert fake.urls[-1] == HC
+    finally:
+        sync_calendars.time.sleep = sleep
+
+
 def test_repeated_identical_failure_still_pings_fail_every_time():
     """The ntfy notification de-duplicates identical errors; the ping must not,
     or the check goes on looking healthy while every run fails."""

@@ -124,6 +124,9 @@ class ICloud(FakeICloudCalendar):
             return any(e > start and s < end for s, e in found)
         return [ICloudEvent(self, uid, data) for uid, data in list(self.store.items())
                 if uid not in self.hide and inside(uid)]
+    def events(self):
+        if 'events' in self.fail: raise self.fail['events']
+        return [ICloudEvent(self, uid, data) for uid, data in self.store.items()]
     def event_by_url(self, url):
         if 'load' in self.fail: raise self.fail['load']
         uid = url.rsplit('/', 1)[1][:-4]
@@ -351,6 +354,24 @@ def test_a_series_that_is_looked_up_keeps_its_cancelled_occurrences():
     assert w.titles()[1] == ['Choir (new)'] and 'exdate' in w.ic.event('choir')
 
 
+def test_the_state_file_suits_an_older_version_again():
+    """Older versions take every difference between Google's answer and `recurrence_sig` for an
+    edit, and would write the series to iCloud without the occurrences cancelled long ago."""
+    w = World('google')
+    for name, day in (('x', 7), ('y', 35)):
+        w.g[name] = {'id': name, 'status': 'cancelled', 'recurringEventId': 'choir',
+                     'originalStartTime': {'dateTime': (FIRST + day * DAY).isoformat()}}
+    w.go(days=24)
+    assert len([l for l in w.rules()[1] if l.startswith('EXDATE')]) == 2, w.rules()
+    w.ic.writes.clear()
+    exdates = [l for l in w.entries['choir']['recurrence_sig'] if l.startswith('EXDATE')]
+    assert len(exdates) == 1, exdates   # what Google still lists
+    w.api.hide.update(('choir', 'x', 'y')); w.go()   # a single series comes without them
+    assert [l for l in w.entries['choir']['recurrence_sig'] if l.startswith('EXDATE')] == exdates
+    w.api.hide.clear(); w.go()
+    assert w.ic.writes == []
+
+
 def test_an_unexpected_answer_is_no_deletion():
     w = World('icloud'); w.go(days=24)
     w.ic.hide.add(w.uid)
@@ -362,33 +383,196 @@ def test_an_unexpected_answer_is_no_deletion():
     assert w.titles() == (['Choir'], ['Choir']) and w.writes == []
 
 
-def test_only_a_404_of_the_real_caldav_client_means_deleted():
+def _real_caldav(fake):
+    """The real caldav client on a small server for `fake`. (calendar, server, extra answers)"""
     import caldav
     import http.server
     import threading
-    answers = {'/ok.ics': (200, Calendar.from_ical(b'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:choir\r\n'
-                                                   b'END:VEVENT\r\nEND:VCALENDAR\r\n').to_ical()),
-               '/503.ics': (503, b'<html/>'), '/empty.ics': (200, b''), '/moved.ics': (410, b'')}
+    from urllib.parse import quote, unquote
+    special = {}   # path: (status, headers, body)
+    name = lambda uid: f'/home/{quote(uid, safe="")}.ics'
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            status, body = answers.get(self.path, (404, b''))
-            self.send_response(status); self.send_header('Content-Length', str(len(body)))
+        def answer(self, status, body=b'', **headers):
+            self.send_response(status)
+            for key, value in {'Content-Type': 'text/xml', 'Content-Length': len(body), **headers}.items():
+                self.send_header(key, str(value))
             self.end_headers(); self.wfile.write(body)
         def log_message(self, *args): pass
-    server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        def do_GET(self):
+            if self.path in special: return self.answer(special[self.path][0], b'', **special[self.path][1])
+            # "/" separates, "%2F" is part of the name
+            uid = unquote(self.path[len('/home/'):])[:-4]
+            if '/' in self.path[len('/home/'):] or uid not in fake.store: return self.answer(404)
+            self.answer(200, fake.store[uid])
+        def do_PUT(self):
+            fake._store(self.rfile.read(int(self.headers['Content-Length']))); self.answer(201)
+        def do_REPORT(self):
+            query = self.rfile.read(int(self.headers['Content-Length'])).decode()
+            window = re.search(r'time-range start="(\w+)" end="(\w+)"', query)
+            if 'REPORT' in special and not window: return self.answer(special['REPORT'])
+            events = fake.events() if not window else fake.date_search(*(
+                real.datetime.strptime(at, '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc) for at in window.groups()))
+            self.answer(207, ('<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:'
+                              'caldav">' + ''.join(
+                f'<D:response><D:href>{name(e._uid)}</D:href><D:propstat><D:prop><C:calendar-data><![CDATA['
+                f'{e.data.decode()}]]></C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>'
+                '</D:response>' for e in events) + '</D:multistatus>').encode())
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    return caldav.Calendar(caldav.DAVClient(url=base, timeout=5), url=base + '/home/'), server, special
+
+
+def test_a_404_alone_does_not_delete_a_series():
+    """With the real caldav client, which asks for "a/b" when the address says "a%2Fb"."""
+    ended = 'RRULE:FREQ=WEEKLY;UNTIL=20260914T170000Z'
+    for uid, broken in (('a/b', None), ('plain', 404), ('plain', 302), ('plain', 503), ('a/b', 'listing')):
+        w = World('icloud')
+        w.g.clear(); w.ic.store.clear(); w.entries.clear()
+        w.ic.add(uid)
+        fake, (w.ic, server, special) = w.ic, _real_caldav(w.ic)
+        run = lambda days: [(w.once(), setattr(Clock, 'at', Clock.at + DAY)) for _ in range(days)]
+        w.api.writes.clear()
+        try:
+            run(24)
+            if broken == 'listing': special['REPORT'] = 500
+            elif broken: special[f'/home/{uid}.ics'] = (broken, {'Location': '/elsewhere.ics'} if broken == 302 else {})
+            fake.change(uid, lines=[ended])   # so that the window query doesn't return it
+            run(3)
+            [event] = w.g.values()
+            carried = broken in (None, 404, 302)
+            assert event['recurrence'] == [ended if carried else WEEKLY], (uid, broken, event['recurrence'])
+            assert 'delete' not in w.api.writes, (uid, broken)
+        finally:
+            server.shutdown(); server.server_close()
+
+
+def test_a_deleted_series_is_deleted_with_the_real_caldav_client():
+    w = World('icloud')
+    fake, (w.ic, server, special) = w.ic, _real_caldav(w.ic)
     try:
-        base = f'http://127.0.0.1:{server.server_port}'
-        calendar = caldav.Calendar(caldav.DAVClient(url=base, timeout=5), url=base + '/home/')
-        find = lambda path: CalendarSync._find_icloud_series(calendar, 'choir', {'icloud_url': base + path})
-        assert find('/gone.ics') is None
-        assert b'UID:choir' in Calendar.from_ical(find('/ok.ics').data).to_ical()
-        for doubtful in ('/503.ics', '/empty.ics', '/moved.ics'):
-            try: found = find(doubtful)
-            except Exception: continue
-            raise AssertionError(f'{doubtful}: {found}')
+        fake.add('other', 'Other', start=FIRST + 300 * DAY, lines=[])
+        for _ in range(24): w.once(); Clock.at += DAY
+        del fake.store[w.uid]
+        special['REPORT'] = 500; w.once()
+        assert len(w.g) == 2, 'not without the second opinion'
+        del special['REPORT']; w.once()
+        assert [e['summary'] for e in w.g.values()] == ['Other']
     finally:
-        server.shutdown()
+        server.shutdown(); server.server_close()
+
+
+def test_an_incomplete_list_is_no_second_opinion():
+    w = World('icloud'); w.go(days=24)
+    w.ic.add('other', 'Other', start=Clock.at + DAY, lines=[]); w.go()
+    w.ic.hide.add(w.uid)
+    w.ic.event_by_url = lambda url: (_ for _ in ()).throw(NotFoundError(url))
+    w.ic.events = lambda: []
+    w.go()
+    assert sorted(w.titles()[0]) == ['Choir', 'Other']
+
+
+def test_google_is_asked_for_exactly_the_id():
+    """No rewriting as in caldav: a 404 is about the event we mean."""
+    from googleapiclient.discovery import build
+    from googleapiclient.http import HttpMock
+    service = build('calendar', 'v3', http=HttpMock(headers={'status': '200'}), static_discovery=True)
+    uri = service.events().get(calendarId='a/b@example.com', eventId='x/y%2F z').uri
+    assert '/calendars/a%2Fb%40example.com/events/x%2Fy%252F%20z?' in uri, uri
+
+
+# ----------------------------- several cancelled occurrences, failed writes ---
+def cancel(w, *weeks):
+    for week in weeks:
+        w.g[f'x{week}'] = {'id': f'x{week}', 'status': 'cancelled', 'recurringEventId': 'choir',
+                           'originalStartTime': {'dateTime': (FIRST + 7 * week * DAY).isoformat()}}
+
+def cancelled_in_icloud(w, uid='choir'):
+    return sorted(at.astimezone(ZONE).strftime('%m%d') for _, at in
+                  CalendarSync._exdates(CalendarSync._extract_ical_recurrence(w.ic.event(uid))))
+
+
+def test_several_cancelled_occurrences():
+    w = World('google'); w.go(days=24)   # 30 September
+    cancel(w, 5); w.go(); cancel(w, 6); w.go()
+    assert cancelled_in_icloud(w) == ['1012', '1019']
+    w.edit('google', 'Choir (new)'); w.go()
+    assert w.titles()[1] == ['Choir (new)'] and cancelled_in_icloud(w) == ['1012', '1019']
+    # One that has left the window, and a new one
+    w = World('google'); cancel(w, 1); w.go(days=24)
+    cancel(w, 6); w.go()
+    assert cancelled_in_icloud(w) == ['0914', '1019']
+    w.edit('google', lines=['RRULE:FREQ=WEEKLY;UNTIL=20261026T180000Z']); w.go()
+    assert w.rules()[1][0] == 'RRULE:FREQ=WEEKLY;UNTIL=20261026T180000Z' and cancelled_in_icloud(w) == ['0914', '1019']
+    # A series that is new to iCloud
+    w = World('google')
+    w.g['second'] = google_series('second', start=FIRST + DAY)
+    for n in (1, 2):
+        w.g[f'y{n}'] = {'id': f'y{n}', 'status': 'cancelled', 'recurringEventId': 'second',
+                        'originalStartTime': {'dateTime': (FIRST + (7 * n + 1) * DAY).isoformat()}}
+    w.go()
+    assert cancelled_in_icloud(w, 'second') == ['0915', '0922']
+
+
+def test_one_event_that_cannot_be_written_does_not_end_the_pass():
+    w = World('google')
+    times = w.sync._google_start_end
+    w.sync._google_start_end = lambda event: 1 / 0 if event['id'] == 'odd' else times(event)
+    w.g['odd'] = google_series('odd', summary='Odd')
+    w.g['later'] = google_series('later', start=FIRST + DAY, summary='Later')
+    assert w.once()[0]['errors'] == 1 and 'later' in w.ic.store
+
+
+def _fail_saving(w):
+    """iCloud refuses to change events until the returned list is emptied."""
+    refused, save = ['x'], ICloudEvent.save
+    def saving(event):
+        if refused and event._cal is w.ic: raise OSError('refused')
+        save(event)
+    ICloudEvent.save = saving
+    return refused, lambda: setattr(ICloudEvent, 'save', save)
+
+
+def test_an_edit_that_could_not_be_written_is_not_overwritten_from_the_other_side():
+    ended = 'RRULE:FREQ=WEEKLY;UNTIL=20261019T170000Z'
+    for origin in BOTH:
+        w = World(origin); w.go(days=24)
+        told = []; w.sync.send_notification = lambda title, text: told.append(title)
+        refused, restore = _fail_saving(w)
+        try:
+            w.edit('google', 'Google title', [ended])
+            assert w.once()[0]['errors'] == 1, 'a failed update counts'
+            w.edit('icloud', 'iPhone title'); w.go()
+            assert w.titles()[0] == ['Google title'] and w.rules()[0] == [ended], (origin, w.titles())
+            assert told == ['Calendar Sync Conflict'], 'said, and only once'
+            refused.clear(); w.go()
+            assert w.titles() == (['Google title'], ['Google title']) and w.rules()[1] == [ended]
+            w.edit('icloud', 'iPhone again'); w.go()
+            assert w.titles() == (['iPhone again'], ['iPhone again']), 'back to normal'
+            assert len(told) == 1
+        finally:
+            restore()
+
+
+def test_an_icloud_edit_that_could_not_be_written_is_not_lost_silently():
+    sync_calendars.time.sleep, sleep = lambda seconds: None, sync_calendars.time.sleep
+    try:
+        for origin in BOTH:
+            w = World(origin); w.go(days=24)
+            told = []; w.sync.send_notification = lambda title, text: told.append(title)
+            patch, w.api.patch = w.api.patch, lambda **k: (_ for _ in ()).throw(FakeHttpError(503))
+            w.edit('icloud', 'iPhone title')
+            assert w.once()[2]['errors'] == 1
+            w.edit('google', 'Google title')
+            w.api.patch = patch; w.go()
+            assert w.titles() == (['Google title'], ['Google title']) and told == ['Calendar Sync Conflict'], origin
+            # Without an edit in Google it just takes longer.
+            w.api.patch = lambda **k: (_ for _ in ()).throw(FakeHttpError(503))
+            w.edit('icloud', 'iPhone title'); w.once()
+            w.api.patch = patch; w.go()
+            assert w.titles() == (['iPhone title'], ['iPhone title']) and len(told) == 1
+    finally:
+        sync_calendars.time.sleep = sleep
 
 
 def test_nothing_is_added_or_deleted_when_the_other_side_is_unknown():

@@ -16,6 +16,7 @@ Run:  python3 tests/test_reconcile.py
 """
 import os, sys, itertools
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,6 +28,7 @@ import reconcile
 reconcile.logger.setLevel(logging.CRITICAL)
 from sync_calendars import CalendarSync
 
+from test_sync_recurring import _icloud_master_ics
 from test_sync_pingpong import (FakeGoogleService, FakeICloudCalendar, SandboxSync,
                                 icloud_ics, cycle, tick_iso)
 
@@ -219,6 +221,111 @@ def test_window_follows_config_not_just_env():
     horizon = datetime.fromisoformat(gsvc._e.last_time_max.replace("Z", "+00:00"))
     days = (horizon - datetime.now(timezone.utc)).days
     assert 5 <= days <= 8, f"config horizon ignored, queried {days} days ahead"
+
+
+# ----------------------------- series ---------------------------------------
+ZURICH = ZoneInfo("Europe/Zurich")
+# Long over, as after weeks with a version that didn't carry over edits of such series.
+FIRST = (datetime.now(ZURICH) - timedelta(days=60)).replace(hour=19, minute=0, second=0, microsecond=0)
+def nth(week): return FIRST + timedelta(days=7 * week)
+def utc(at):   return at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+def local(at): return at.strftime("%Y%m%dT%H%M%S")
+
+
+def series_diffs(google_lines, icloud_lines, cancelled=(), start=FIRST, icloud_start=None):
+    """What reconcile says about a series that is written like this on the two sides."""
+    if isinstance(start, datetime):
+        key, zone, length = "dateTime", {"timeZone": "Europe/Zurich"}, timedelta(hours=1)
+    else:
+        key, zone, length = "date", {}, timedelta(days=1)
+    g = {"choir": {"id": "choir", "iCalUID": "choir@google.com", "summary": "Choir", "status": "confirmed",
+                   "start": {key: start.isoformat(), **zone}, "end": {key: (start + length).isoformat(), **zone},
+                   "recurrence": google_lines, "updated": tick_iso()}}
+    for n, at in enumerate(cancelled):
+        g[f"x{n}"] = {"id": f"x{n}", "status": "cancelled", "recurringEventId": "choir",
+                      "originalStartTime": {key: at.isoformat()}}
+    ic = FakeICloudCalendar()
+    ics = _icloud_master_ics("choir", "Choir", icloud_lines, icloud_start or start)
+    ic._store(ics if key == "dateTime" else ics.replace(
+        f"DTEND;VALUE=DATE:{start:%Y%m%d}".encode(), f"DTEND;VALUE=DATE:{start + length:%Y%m%d}".encode()))
+    before = repr((g, ic.store))
+    state = {"last_sync": None, "synced_events": {}, "last_error": None, "last_notification_sent": None}
+    r = run_reconcile(g, ic, state)
+    assert repr((g, ic.store)) == before and state["synced_events"] == {}, "reconcile only reads"
+    assert r["only_in_google"] == r["only_in_icloud"] == [], r
+    return [d for m in r["in_both_mismatch"] for d in m[3]]
+
+
+def test_series_that_mean_the_same_are_not_drift():
+    until = nth(20)
+    same = [
+        (["RRULE:FREQ=WEEKLY"], ["RRULE:INTERVAL=1;FREQ=WEEKLY;WKST=MO"]),
+        ([f"RRULE:FREQ=WEEKLY;UNTIL={utc(until)}"], [f"RRULE:UNTIL={local(until)};FREQ=WEEKLY"]),
+        ([f"RRULE:FREQ=WEEKLY;UNTIL={utc(until)}"], [f"RRULE:FREQ=WEEKLY;UNTIL={until:%Y%m%d}"]),
+        ([f"RRULE:FREQ=WEEKLY;UNTIL={utc(until)}"], ["RRULE:FREQ=WEEKLY;COUNT=21"]),
+        (["RRULE:FREQ=WEEKLY;BYDAY=MO,WE"], ["RRULE:FREQ=WEEKLY;BYDAY=WE,MO"]),
+        (["RRULE:FREQ=WEEKLY", f"EXDATE:{utc(nth(10))}", f"EXDATE:{utc(nth(11))}"],
+         ["RRULE:FREQ=WEEKLY", f"EXDATE;TZID=Europe/Zurich:{local(nth(11))},{local(nth(10))}"]),
+        # Google no longer lists what was cancelled before the window.
+        (["RRULE:FREQ=WEEKLY"], ["RRULE:FREQ=WEEKLY", f"EXDATE:{utc(nth(2))}"]),
+    ]
+    for google, icloud in same:
+        assert series_diffs(google, icloud) == [], (google, icloud)
+    assert series_diffs(["RRULE:FREQ=WEEKLY"], ["RRULE:FREQ=WEEKLY", f"EXDATE:{utc(nth(10))}"],
+                        cancelled=[nth(10)]) == [], "a cancelled occurrence in Google is an EXDATE in iCloud"
+    day = FIRST.date()
+    assert series_diffs(["RRULE:FREQ=WEEKLY"], ["RRULE:FREQ=WEEKLY", f"EXDATE;VALUE=DATE:{nth(10):%Y%m%d}"],
+                        cancelled=[nth(10).date()], start=day) == []
+
+
+def test_series_that_differ_are_reported():
+    weekly = ["RRULE:FREQ=WEEKLY"]
+    for google, icloud, cancelled in (
+        ([f"RRULE:FREQ=WEEKLY;UNTIL={utc(nth(12))}"], weekly, []),       # ended in Google only
+        (weekly, ["RRULE:FREQ=WEEKLY;INTERVAL=2"], []),
+        (weekly, weekly, [nth(10)]),                                     # cancelled in Google only
+        (weekly, weekly + [f"EXDATE:{utc(nth(10))}"], []),               # cancelled in iCloud only
+        (weekly, [], []),                                                # no longer repeats in iCloud
+    ):
+        diffs = series_diffs(google, icloud, cancelled)
+        assert len(diffs) == 1 and diffs[0].startswith("repeats:"), (google, icloud, diffs)
+    # In UTC, it moves by an hour when daylight saving time changes.
+    diffs = series_diffs(weekly, weekly, icloud_start=FIRST.astimezone(timezone.utc))
+    assert len(diffs) == 1 and diffs[0].startswith("repeats:"), diffs
+
+
+def test_all_day_and_timed_differ():
+    day = START.date()
+    g = {"d": {"id": "d", "iCalUID": "d@google.com", "summary": "Trip", "updated": tick_iso(),
+               "start": {"date": day.isoformat()}, "end": {"date": (day + timedelta(days=1)).isoformat()}}}
+    midnight = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    state = {"last_sync": None, "synced_events": {}, "last_error": None, "last_notification_sent": None}
+    for start, expected in ((midnight, ["all-day: only in Google"]), (midnight.replace(tzinfo=None), [])):
+        ic = FakeICloudCalendar()
+        ic._store(icloud_ics("d", start, summary="Trip", end=start + timedelta(days=1)))
+        r = run_reconcile(g, ic, state)
+        assert [d for m in r["in_both_mismatch"] for d in m[3]] == expected, (start, r["in_both_mismatch"])
+
+
+def test_series_copied_by_the_sync_are_not_drift():
+    """Whatever the sync itself writes, in both directions."""
+    rules = (["RRULE:FREQ=WEEKLY"], ["RRULE:FREQ=DAILY;INTERVAL=3;COUNT=90"], ["RRULE:FREQ=MONTHLY;BYDAY=2TU"],
+             ["RRULE:FREQ=WEEKLY", f"EXDATE;TZID=Europe/Zurich:{local(nth(10))}"], [f"RRULE:FREQ=YEARLY"])
+    g, ic = {}, FakeICloudCalendar()
+    for n, lines in enumerate(rules):
+        g[f"g{n}"] = {"id": f"g{n}", "iCalUID": f"g{n}@google.com", "summary": f"G{n}", "recurrence": lines,
+                      "start": {"dateTime": FIRST.isoformat(), "timeZone": "Europe/Zurich"},
+                      "end": {"dateTime": (FIRST + timedelta(hours=1)).isoformat(), "timeZone": "Europe/Zurich"},
+                      "updated": tick_iso()}
+        ic._store(_icloud_master_ics(f"i{n}", f"I{n}", lines, FIRST))
+    for n in (9, 11):
+        g[f"x{n}"] = {"id": f"x{n}", "status": "cancelled", "recurringEventId": "g0",
+                      "originalStartTime": {"dateTime": nth(n).isoformat()}}
+    # A changed occurrence is not synced, and no event of its own.
+    g["m"] = {**g["g0"], "id": "m", "recurringEventId": "g0", "originalStartTime": {"dateTime": nth(10).isoformat()}}
+    r = run_reconcile(g, ic, _synced(g, ic))
+    assert len(ic.store) == 2 * len(rules) == len(r["in_both_match"]), [m[3] for m in r["in_both_mismatch"]]
+    assert r["only_in_google"] == r["only_in_icloud"] == []
 
 
 def _run_all():

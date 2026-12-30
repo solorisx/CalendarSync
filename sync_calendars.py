@@ -413,7 +413,9 @@ class CalendarSync:
             for k in ('RRULE', 'RDATE', 'EXDATE'):
                 if k in sub:
                     component.pop(k, None)
-                    component.add(k, sub[k])
+                    # Several lines of one kind (say, two EXDATEs) come as a list.
+                    for value in sub[k] if isinstance(sub[k], list) else [sub[k]]:
+                        component.add(k, value)
 
     @staticmethod
     def _extract_ical_recurrence(component):
@@ -651,7 +653,10 @@ class CalendarSync:
 
     @staticmethod
     def _find_icloud_series(icloud_calendar, uid, entry):
-        """The same for iCloud, by the address the series had when it was last seen."""
+        """The same for iCloud, by the address the series had when it was last seen.
+
+        None is only a hint here: caldav rewrites addresses ("%2F" becomes "/"), so a 404
+        can also be about another address. See _list_icloud."""
         try:
             event = icloud_calendar.event_by_url(entry['icloud_url'])
         except caldav.lib.error.NotFoundError:
@@ -659,6 +664,58 @@ class CalendarSync:
         if uid not in {str(c.get('uid')) for c in Calendar.from_ical(event.data).walk('VEVENT')}:
             raise ValueError("unexpected answer from iCloud")
         return event
+
+    @staticmethod
+    def _list_icloud(icloud_calendar, seen_uids):
+        """{UID: event} of the whole iCloud calendar, however old. Raises unless it is complete.
+
+        The second opinion before a series is deleted in Google. It needs neither an address
+        nor a search by UID, which iCloud may not support properly. It has to contain at
+        least what the window query has just returned."""
+        found = {}
+        for event in icloud_calendar.events():
+            for component in Calendar.from_ical(event.data).walk('VEVENT'):
+                found[str(component.get('uid'))] = event
+        if not seen_uids <= found.keys():
+            raise ValueError("incomplete answer from iCloud")
+        return found
+
+    def _icloud_copy(self, icloud_calendar, uid, entry, existing_icloud_events):
+        """The iCloud event to write a Google edit into, also if it is an ended series."""
+        event = existing_icloud_events.get(uid)
+        if event is None and entry.get('icloud_url'):
+            try:
+                with SuppressCaldavOutput():
+                    event = self._find_icloud_series(icloud_calendar, uid, entry)
+            except Exception as e:
+                logger.warning(f"Could not look up series '{entry.get('title')}' in iCloud: {e}")
+        return event
+
+    def _write_google_edit(self, icloud_event, event, recurrence, since, entry):
+        """Carry an edit made in Google over to an existing iCloud event."""
+        cal = Calendar.from_ical(icloud_event.data)
+        changed = False
+        for component in cal.walk('VEVENT'):
+            if component.get('recurrence-id'):
+                continue
+            before = component.to_ical()
+            self._apply_google_fields_to_vevent(
+                component, event, recurrence=self._keep_old_exdates(component, recurrence, since))
+            changed = component.to_ical() != before
+            break
+        self._add_missing_vtimezone(cal)
+        icloud_event.data = cal.to_ical()
+        icloud_event.save()
+        entry.pop('google_edit_pending', None)
+        if entry.pop('icloud_edit_pending', None) and changed:
+            self._report_conflict(event.get('summary'))
+
+    def _report_conflict(self, title):
+        """An edit in iCloud loses against one in Google that is older than one interval, or
+        the other way round, because one of them could not be carried over at first."""
+        logger.warning(f"'{title}' was changed in both calendars, Google wins")
+        self.send_notification("Calendar Sync Conflict", f"'{title}' was changed in both calendars. "
+                               "The version in Google is kept, please check it.")
 
     def _record_synced_event(self, event_id, title, source, start, last_modified=None, failed=False, error=None, icloud_uid=None, last_modified_google=None, last_modified_icloud=None, source_calendar_id=None, end=None):
         """Record a synced event in the state"""
@@ -1057,24 +1114,16 @@ class CalendarSync:
                     continue
                 # The state key IS the iCloud UID for iCloud-origin events.
                 icloud_event = (
-                    existing_icloud_events.get(ical_uid)
-                    or existing_icloud_events.get(self._sanitize_icloud_uid(ical_uid))
+                    existing_icloud_events.get(self._sanitize_icloud_uid(ical_uid))
+                    or self._icloud_copy(icloud_calendar, ical_uid, entry, existing_icloud_events)
                 )
+                entry['google_edit_pending'] = True  # until it is written
                 if icloud_event is None:
                     logger.warning(f"  Google edit to '{event_title}' not written back: event not found in iCloud window")
                     continue
                 try:
-                    cal = Calendar.from_ical(icloud_event.data)
-                    for component in cal.walk():
-                        if component.name == "VEVENT" and not component.get('recurrence-id'):
-                            self._apply_google_fields_to_vevent(
-                                component, event, recurrence=self._keep_old_exdates(
-                                    component, _recurrence_for(event), _exdates_since(event))
-                            )
-                            break
-                    self._add_missing_vtimezone(cal)
-                    icloud_event.data = cal.to_ical()
-                    icloud_event.save()
+                    self._write_google_edit(
+                        icloud_event, event, _recurrence_for(event), _exdates_since(event), entry)
                     entry['last_modified_google'] = last_modified
                     entry['last_modified'] = last_modified
                     # Our write may bump iCloud's LAST-MODIFIED; invalidate that baseline
@@ -1120,21 +1169,13 @@ class CalendarSync:
                 if (last_modified and not _same_instant(last_modified, baseline)) or recurrence_changed:
                     logger.debug(f"  Event modified: {event_title} (was: {baseline}, now: {last_modified}, recurrence_changed={recurrence_changed})")
                     # Update the existing iCloud event
-                    if safe_uid in existing_icloud_events:
+                    stored_state['google_edit_pending'] = True  # until it is written
+                    icloud_event = self._icloud_copy(
+                        icloud_calendar, safe_uid, stored_state, existing_icloud_events)
+                    if icloud_event is not None:
                         try:
-                            icloud_event = existing_icloud_events[safe_uid]
-                            cal = Calendar.from_ical(icloud_event.data)
-                            for component in cal.walk():
-                                if component.name == "VEVENT" and not component.get('recurrence-id'):
-                                    # Refresh recurrence too (RRULE/EXDATE may have changed).
-                                    self._apply_google_fields_to_vevent(
-                                        component, event, recurrence=self._keep_old_exdates(
-                                            component, _recurrence_for(event), _exdates_since(event))
-                                    )
-                                    break
-                            self._add_missing_vtimezone(cal)
-                            icloud_event.data = cal.to_ical()
-                            icloud_event.save()
+                            self._write_google_edit(
+                                icloud_event, event, _recurrence_for(event), _exdates_since(event), stored_state)
                             self.state['synced_events'][event_uid]['last_modified_google'] = last_modified
                             self.state['synced_events'][event_uid]['last_modified'] = last_modified
                             self._refresh_entry_times(
@@ -1156,8 +1197,13 @@ class CalendarSync:
                             logger.info(f"Updated in iCloud: {event_title}")
                         except Exception as e:
                             logger.error(f"Failed to update '{event_title}' in iCloud: {e}")
+                            error_count += 1
                 else:
                     logger.debug(f"  Skipping: Already in sync state (not modified)")
+                    if stored_rec_sig is not None and event_uid not in looked_up:
+                        # Follow what drops out of Google's answer with time: older versions
+                        # would take it for an edit.
+                        stored_state['recurrence_sig'] = cur_rec_sig
                 continue
 
             if not icloud_known:
@@ -1180,35 +1226,36 @@ class CalendarSync:
                 continue
 
             # Create iCloud event
-            cal = Calendar()
-            ical_event = Event()
-
-            ical_event.add('summary', event.get('summary', 'No Title'))
-            if event.get('description'):
-                ical_event.add('description', event['description'])
-
-            ev_start, ev_end = self._google_start_end(event)
-            ical_event.add('dtstart', ev_start)
-            ical_event.add('dtend', ev_end)
-            ical_event.add('uid', safe_uid)
-
-            # Carry the recurrence (RRULE/RDATE/EXDATE, plus any occurrence cancellations)
-            # so a recurring series is written to iCloud as ONE recurring VEVENT, not N copies.
-            self._apply_google_recurrence(ical_event, _recurrence_for(event))
-
-            # Add 30-minute reminder
-            alarm = Alarm()
-            alarm.add('action', 'DISPLAY')
-            alarm.add('trigger', timedelta(minutes=-30))
-            alarm.add('description', 'Reminder')
-            ical_event.add_component(alarm)
-
-            cal.add_component(ical_event)
-            self._add_missing_vtimezone(cal)
-
+            event_start = event['start'].get('dateTime', event['start'].get('date'))
+            event_end = _google_event_end(event)
+            ical_data = b''
             try:
-                event_start = event['start'].get('dateTime', event['start'].get('date'))
-                event_end = _google_event_end(event)
+                cal = Calendar()
+                ical_event = Event()
+
+                ical_event.add('summary', event.get('summary', 'No Title'))
+                if event.get('description'):
+                    ical_event.add('description', event['description'])
+
+                ev_start, ev_end = self._google_start_end(event)
+                ical_event.add('dtstart', ev_start)
+                ical_event.add('dtend', ev_end)
+                ical_event.add('uid', safe_uid)
+
+                # Carry the recurrence (RRULE/RDATE/EXDATE, plus any occurrence cancellations)
+                # so a recurring series is written to iCloud as ONE recurring VEVENT, not N copies.
+                self._apply_google_recurrence(ical_event, _recurrence_for(event))
+
+                # Add 30-minute reminder
+                alarm = Alarm()
+                alarm.add('action', 'DISPLAY')
+                alarm.add('trigger', timedelta(minutes=-30))
+                alarm.add('description', 'Reminder')
+                ical_event.add_component(alarm)
+
+                cal.add_component(ical_event)
+                self._add_missing_vtimezone(cal)
+
                 ical_data = cal.to_ical()
                 retry(lambda: icloud_calendar.save_event(ical_data))
                 self._record_synced_event(
@@ -1485,6 +1532,7 @@ class CalendarSync:
                     stored_state['oneway_recurring'] = is_recurring
                     stored_modified = stored_state.get('last_modified_google') or stored_state.get('last_modified') or stored_state.get('synced_at')
                     if last_modified and stored_modified and last_modified != stored_modified and safe_uid in existing_icloud_events:
+                        stored_state['google_edit_pending'] = True  # until it is written
                         try:
                             icloud_event = existing_icloud_events[safe_uid]
                             cal = Calendar.from_ical(icloud_event.data)
@@ -1497,6 +1545,9 @@ class CalendarSync:
                                     break
                             icloud_event.data = cal.to_ical()
                             icloud_event.save()
+                            stored_state.pop('google_edit_pending', None)
+                            if stored_state.pop('icloud_edit_pending', None):
+                                self._report_conflict(prefixed_title)
                             self.state['synced_events'][state_key]['last_modified_google'] = last_modified
                             self.state['synced_events'][state_key]['last_modified'] = last_modified
                             # Our own write may bump iCloud's LAST-MODIFIED. Invalidate the
@@ -1514,6 +1565,7 @@ class CalendarSync:
                             logger.info(f"  Updated in iCloud (mirror): {prefixed_title}")
                         except Exception as e:
                             logger.error(f"  Failed to update mirror '{prefixed_title}' in iCloud: {e}")
+                            error_count += 1
                     continue
 
                 # Event already present in iCloud (e.g. state lost) — just record it
@@ -1702,6 +1754,13 @@ class CalendarSync:
             return
         if baseline is not None and _same_instant(last_modified, baseline):
             return
+        if entry.get('google_edit_pending'):
+            # Google was edited first and iCloud doesn't have that yet. Writing this back
+            # would undo it, with all its fields.
+            entry['last_modified_icloud'] = last_modified
+            entry['icloud_lm_absent'] = False
+            self._report_conflict(title)
+            return
 
         # The mirror writes prefixed titles into iCloud; strip the prefix before
         # patching or it compounds on every edit.
@@ -1749,9 +1808,11 @@ class CalendarSync:
                 logger.warning(f"  Write-back target no longer exists in '{target_label}': {summary}")
             else:
                 logger.error(f"  Failed to write '{summary}' back to '{target_label}': {e}")
+                entry['icloud_edit_pending'] = True
                 counters['errors'] += 1
             return
 
+        entry.pop('icloud_edit_pending', None)
         entry['last_modified_icloud'] = last_modified
         entry['icloud_lm_absent'] = last_modified is None
         entry['last_modified'] = last_modified
@@ -1866,7 +1927,7 @@ class CalendarSync:
                 pass  # reported below
         seen_keys = seen_uids | {google_origin_by_icloud_uid[uid][0]
                                  for uid in seen_uids & google_origin_icloud_uids}
-        looked_up, deleted_series, series_urls = set(), set(), {}
+        looked_up, deleted_series, series_urls, everything = set(), set(), {}, None
         for key, entry in (self._missing_series('google', seen_keys)
                            + self._missing_series('icloud', seen_keys)):
             if not entry.get('icloud_url'):
@@ -1875,6 +1936,11 @@ class CalendarSync:
             try:
                 with SuppressCaldavOutput():
                     event = self._find_icloud_series(icloud_calendar, uid, entry)
+                    if event is None and entry.get('source') == 'icloud':
+                        # Google's copy would be deleted for this, so make sure.
+                        if everything is None:
+                            everything = self._list_icloud(icloud_calendar, seen_uids)
+                        event = everything.get(uid)
             except Exception as e:
                 logger.warning(f"Could not look up series '{entry.get('title')}' in iCloud, leaving it alone: {e}")
                 continue
@@ -1956,6 +2022,11 @@ class CalendarSync:
                         if last_modified and not _same_instant(last_modified, baseline):
                             event_title = str(component.get('summary', 'No Title'))
                             logger.debug(f"  Event modified: {event_title} (was: {baseline}, now: {last_modified})")
+                            if stored_state.get('google_edit_pending'):
+                                # See _writeback_to_google.
+                                stored_state['last_modified_icloud'] = last_modified
+                                self._report_conflict(event_title)
+                                continue
                             # Find the Google event and update it
                             g_event = existing_google_events.get(event_id)
                             if g_event:
@@ -1980,6 +2051,7 @@ class CalendarSync:
                                         eventId=g_event['id'],
                                         body=patch_body
                                     ).execute()
+                                    stored_state.pop('icloud_edit_pending', None)
                                     self.state['synced_events'][event_id]['last_modified_icloud'] = last_modified
                                     self.state['synced_events'][event_id]['last_modified'] = last_modified
                                     self.state['synced_events'][event_id]['title'] = event_title
@@ -1993,6 +2065,8 @@ class CalendarSync:
                                     logger.info(f"Updated in Google: {event_title}")
                                 except Exception as e:
                                     logger.error(f"Failed to update '{event_title}' in Google: {e}")
+                                    stored_state['icloud_edit_pending'] = True
+                                    error_count += 1
                         else:
                             logger.debug(f"  Skipping: Already in sync state (not modified)")
                         continue
@@ -2127,6 +2201,7 @@ class CalendarSync:
                                     logger.info(f"Updated existing Google event: {event_title}")
                                 except Exception as patch_err:
                                     logger.error(f"Failed to update existing Google event '{event_title}': {patch_err}")
+                                    error_count += 1
                             else:
                                 logger.warning(f"409 but could not locate event in Google even by iCalUID lookup: {event_title} ({event_id})")
                             self._record_synced_event(
@@ -2357,7 +2432,10 @@ class CalendarSync:
             logger.info(message)
 
             # Send notification if any events were added, updated, or deleted
-            if total_added > 0 or total_updated > 0 or total_deleted > 0 or total_errors > 0:
+            # Something that fails again in every pass is reported once.
+            same_errors = total_errors > 0 and total_errors == self.state.get('last_error_count')
+            self.state['last_error_count'] = total_errors
+            if total_added > 0 or total_updated > 0 or total_deleted > 0 or (total_errors > 0 and not same_errors):
                 notification_parts = []
 
                 # Added events from Google
@@ -2462,7 +2540,7 @@ class CalendarSync:
 
                 notification_message = "\n".join(notification_parts)
                 self.send_notification("Calendar Sync", notification_message)
-            else:
+            elif total_errors == 0:
                 # No changes — check if heartbeat notification is due
                 last_notified = self.state.get('last_notification_sent')
                 heartbeat_due = True
@@ -2484,7 +2562,8 @@ class CalendarSync:
                     else:
                         logger.debug(f"Heartbeat due but outside day hours ({HEARTBEAT_DAY_START}:00-{HEARTBEAT_DAY_END}:00), skipping")
 
-            self.ping_healthchecks(data=message)
+            # An event that can't be carried over leaves the calendars different.
+            self.ping_healthchecks('/fail' if total_errors else '', data=message)
             return True
 
         except Exception as e:

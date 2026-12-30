@@ -101,7 +101,7 @@ self-hosted instance - any ping URL works):
 ```
 
 Each sync pings `/start` when it begins, the plain URL when it succeeds, and `/fail` when
-it raises, with the run summary or error as the ping body, so the event log on
+it raises or when an event could not be carried over, with the run summary or error as the ping body, so the event log on
 healthchecks.io shows what each run did. If the success ping stops arriving,
 healthchecks.io alerts you by its own schedule, from outside the machine that is stuck.
 
@@ -132,7 +132,10 @@ authoritative and discard edits made on the copy.
 
 **Conflict rule:** if the same event is edited on *both* sides within one sync interval,
 the **Google-side edit wins** — the Google → iCloud pass runs first, and the losing edit is
-overwritten rather than bounced back and forth.
+overwritten rather than bounced back and forth. The winner replaces the other side with all its
+fields: title, description, times and, for a series, the rule. The same holds if an edit could not be
+carried over at first (say, iCloud refused it) and the other side is edited meanwhile: the version in
+Google is kept, and you are told.
 
 Write-backs are reported separately in notifications, prefixed with `↩`.
 
@@ -321,7 +324,8 @@ Then restart: `docker-compose restart`
    - Sent only when events are added or deleted
    - Includes event names and dates
    - Shows up to 5 events per category
-   - Errors are reported only once (no spam)
+   - Errors are reported only once (no spam). An event that can't be synced is tried again in
+     every pass, but reported again only when the number of such events changes
 
 ### Deletion Propagation
 
@@ -344,13 +348,38 @@ Edits and deletions of a series reach the other calendar also long after its fir
 Ending a series ("delete this and all following") counts as an edit. A series that is over stays
 in both calendars.
 
-**After updating from a version that stopped following a series two days after its first
-occurrence:** the first sync changes nothing in either calendar. What was edited on one side only
-in the meantime stays different until the next edit: whichever side is edited then wins with all its
-fields. To see such differences beforehand, run `docker-compose run --rm calendar-sync python
-reconcile.py`. A series that was deleted on one side only shortly before the update may appear there
-once more; delete it again. Running series from iCloud count as Google's from then on: delete them
-in Google to have them deleted on both sides.
+Before a series is deleted in Google because it is gone from iCloud, the sync looks for it twice: at
+its address, and in the list of the whole calendar. If one of the two finds it or fails, nothing is
+deleted and the next pass asks again.
+
+Switching off "repeat" for a series in iCloud does not reach Google, where it goes on repeating.
+Change it in Google instead, or end the series.
+
+**Updating from a version that stopped following a series two days after its first occurrence.**
+Differences that arose in the meantime stay until the next edit, and then the edited side overwrites
+the other with all its fields. An end that was set only in Google, for example, is lost if you then
+change the title on the iPhone. So compare the calendars *before* the new version starts:
+
+```bash
+docker-compose down
+cp data/sync_state.json data/sync_state.before-update.json
+git pull
+docker-compose build
+docker-compose run --rm calendar-sync python reconcile.py   # changes nothing in the calendars
+# correct each reported difference by hand, on both sides, and run it again until none is left
+docker-compose up -d
+```
+
+- `reconcile.py` compares the occurrences of a series from yesterday on, so another spelling of the
+  same rule is not reported. A copy in UTC (see above) is: its times are wrong for part of the year.
+- The first sync then adds, changes and deletes nothing. The exception is a series that was deleted on
+  one side only: it is listed as missing there, and unless you delete it on the other side too, it
+  comes back.
+- Running series from iCloud count as Google's from then on: delete them in Google to have them
+  deleted on both sides.
+- To go back to the older version, keep the current `sync_state.json`. The copy is for the case that
+  the file gets damaged. Don't restore it weeks later: the older version would then take
+  occurrences cancelled long ago for a change, and they would reappear in iCloud (in the past).
 
 **One-time cutover after upgrading:** earlier versions expanded recurring series into many
 per-occurrence copies. After upgrading, each series becomes one recurring event, but the old
