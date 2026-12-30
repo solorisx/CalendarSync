@@ -237,6 +237,30 @@ def test_genuine_icloud_edit_propagates_once():
     assert gr["updated"] == 0 and ir["updated"] == 0, f"should settle: {gr} {ir}"
 
 
+def test_google_edit_right_after_our_write_reaches_icloud():
+    """An edit made in Google before the next pass must not be taken for our own write."""
+    g = {}
+    ic = FakeICloudCalendar(bump_on_update=True, emit_last_modified=True)
+    ic._store(icloud_ics("dentist-uid-1", START))
+    s = SandboxSync(g, ic)
+    cycle(s)  # adds it to Google
+    gid = next(iter(g))
+    def edit_in_google(summary):
+        g[gid]["summary"] = summary
+        g[gid]["updated"] = tick_iso()
+    edit_in_google("Dentist (Google)")
+    gr, ir = cycle(s)
+    assert gr["updated"] == 1 and ic.summary_of("dentist-uid-1") == "Dentist (Google)", gr
+    ic.user_edit("dentist-uid-1", "Dentist (iPhone)")
+    cycle(s)  # updates it in Google
+    assert g[gid]["summary"] == "Dentist (iPhone)"
+    edit_in_google("Dentist (Google again)")
+    gr, ir = cycle(s)
+    assert gr["updated"] == 1 and ic.summary_of("dentist-uid-1") == "Dentist (Google again)", gr
+    gr, ir = cycle(s)
+    assert gr["updated"] == 0 and ir["updated"] == 0, f"should settle: {gr} {ir}"
+
+
 def test_cleanup_keeps_events_inside_window():
     """_cleanup_past_events must not drop an event still inside the sync window
     (start within the last day), which previously re-seeded change detection."""

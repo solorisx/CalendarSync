@@ -1,0 +1,2 @@
+# For the tests only: pip install -r requirements.txt -r requirements-dev.txt
+jsonschema==4.26.0
